@@ -4,7 +4,7 @@ agent-traces is a native CLI that reads coding-agent session stores. Build, test
 
 ## Where changes land
 
-agent-traces is developed in the Harbor monorepo (`royalaid/harbor`, folder `agent-traces/`, Harbor decisions D042 and D043). `royalaid/agent-traces` is a one-way published mirror of that folder: releases and Actions run there, and nobody commits or opens pull requests there. Run `cargo` from `agent-traces/`, which keeps its own Cargo package; Harbor has no root Cargo workspace. Files under `.github/workflows/` here are inert in Harbor and run in the mirror. Everything in this folder is published to the public mirror, so keep private paths, hosts, identifiers and secrets out of it.
+agent-traces is developed in the Harbor monorepo (`royalaid/harbor`, folder `agent-traces/`, Harbor decisions D042 and D043). `royalaid/agent-traces` is a one-way published mirror of that folder: releases and Actions run there, and nobody commits or opens pull requests there. Run `cargo` from `agent-traces/`, which keeps its own Cargo package; Harbor has no root Cargo workspace. Before running `cargo xwin build --target x86_64-pc-windows-msvc` from this checkout, run `python scripts/preflight_windows_cross.py` to verify the pinned `rust-toolchain.toml` MSVC target and `llvm-lib` on `PATH`. Files under `.github/workflows/` here are inert in Harbor and run in the mirror. Everything in this folder is published to the public mirror, so keep private paths, hosts, identifiers and secrets out of it.
 
 ## Formal verification
 
