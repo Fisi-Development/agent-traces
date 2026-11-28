@@ -12,9 +12,13 @@ use serde_json::{Value, json};
 use std::{
     borrow::Borrow,
     collections::BTreeSet,
+    ops::Range,
     path::{Component, Path, PathBuf},
     sync::LazyLock,
 };
+
+const SHOW_STDOUT_BUDGET: usize = 20_000;
+
 #[derive(Default, Debug)]
 pub struct CommandOutput {
     pub stdout: String,
@@ -175,7 +179,7 @@ fn show_json(
         return Ok(artifact(ctx.expand(&path.to_string_lossy()), text, false));
     }
     let chars = text.chars().count();
-    if chars <= 20000 || opts.full_stdout {
+    if chars <= SHOW_STDOUT_BUDGET || opts.full_stdout {
         return Ok(CommandOutput {
             stdout: text,
             ..Default::default()
@@ -192,6 +196,95 @@ fn show_json(
     }))? + "\n";
     Ok(result)
 }
+
+fn grep_excerpt(text: &str, matched: Range<usize>) -> String {
+    const CONTEXT: usize = 60;
+    const MAX_MATCH: usize = 240;
+
+    // Match offsets refer to the lowercase text, where a character may expand.
+    let mut lower_end = 0;
+    let mut offsets = text.char_indices().map(|(byte, ch)| {
+        let lower_start = lower_end;
+        lower_end += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+        (byte, lower_start, lower_end)
+    });
+    let (start, _, _) = offsets.find(|&(_, _, end)| end > matched.start).unwrap();
+    let end = offsets
+        .find(|&(_, start, _)| start >= matched.end)
+        .map_or(text.len(), |(byte, _, _)| byte);
+    let excerpt_start = text[..start]
+        .char_indices()
+        .rev()
+        .nth(CONTEXT - 1)
+        .map_or(0, |(byte, _)| byte);
+    let excerpt_end = text[start..end].char_indices().nth(MAX_MATCH).map_or_else(
+        || {
+            text[end..]
+                .char_indices()
+                .nth(CONTEXT)
+                .map_or(text.len(), |(byte, _)| end + byte)
+        },
+        |(byte, _)| start + byte,
+    );
+    format!(
+        "{}{}{}",
+        if excerpt_start > 0 { "…" } else { "" },
+        one_line(&text[excerpt_start..excerpt_end], MAX_MATCH + 2 * CONTEXT),
+        if excerpt_end < text.len() { "…" } else { "" },
+    )
+}
+
+fn grep_spill<'a>(
+    events: impl Iterator<Item = &'a str>,
+    needles: &[String],
+    len: usize,
+    path: &Path,
+) -> String {
+    const MAX_EXCERPTS: usize = 24;
+    const EXCERPTS_HEADING: &str = "\nMatching excerpts:\n";
+    const MORE_MATCHES: &str = "\nMore matches in the saved render.\n";
+
+    let mut stdout = format!(
+        "Output is {len} chars, over the {SHOW_STDOUT_BUDGET} budget. Full render: {}\n\
+         Read the saved render in slices, or narrow with --turns 3-5 or --tail 2.\n",
+        path.display()
+    );
+    let mut count = 0;
+    for event in events {
+        let event = redact(event);
+        let lower = event.to_lowercase();
+        for needle in needles.iter().filter(|needle| !needle.is_empty()) {
+            for (start, matched) in lower.match_indices(needle) {
+                if count == MAX_EXCERPTS {
+                    stdout.push_str(MORE_MATCHES);
+                    return stdout;
+                }
+                let excerpt = grep_excerpt(&event, start..start + matched.len());
+                if stdout.chars().count()
+                    + excerpt.chars().count()
+                    + EXCERPTS_HEADING.len()
+                    + MORE_MATCHES.len()
+                    + 1
+                    > SHOW_STDOUT_BUDGET
+                {
+                    stdout.push_str(MORE_MATCHES);
+                    return stdout;
+                }
+                if count == 0 {
+                    stdout.push_str(EXCERPTS_HEADING);
+                }
+                stdout.push_str(&excerpt);
+                stdout.push('\n');
+                count += 1;
+            }
+        }
+    }
+    if count == 0 {
+        stdout.push_str("\nNo matching excerpts available in this render.\n");
+    }
+    stdout
+}
+
 pub fn show(
     ctx: &Context,
     row: &Session,
@@ -213,12 +306,12 @@ pub fn show(
             (n.saturating_sub(usize::try_from(opts.tail).unwrap_or(usize::MAX)) + 1..=n).collect()
         });
     }
-    if !opts.grep.is_empty() {
-        let gs = opts
-            .grep
-            .iter()
-            .map(|s| s.to_lowercase())
-            .collect::<Vec<_>>();
+    let needles = opts
+        .grep
+        .iter()
+        .map(|s| s.to_lowercase())
+        .collect::<Vec<_>>();
+    if !needles.is_empty() {
         let allowed = sel.as_ref().filter(|s| !s.is_empty());
         sel = Some(
             turns
@@ -226,7 +319,7 @@ pub fn show(
                 .enumerate()
                 .filter(|(i, t)| {
                     allowed.is_none_or(|a| a.contains(&(i + 1)))
-                        && gs
+                        && needles
                             .iter()
                             .all(|g| t.iter().any(|e| event_text(e).to_lowercase().contains(g)))
                 })
@@ -246,6 +339,7 @@ pub fn show(
                 .unwrap_or_default()
         ),
     ];
+    let mut rendered_events = Vec::new();
     for (i, turn) in turns.iter().enumerate() {
         if sel.as_ref().is_some_and(|s| !s.contains(&(i + 1))) {
             continue;
@@ -264,6 +358,9 @@ pub fn show(
                 opts.full || opts.tools_only,
             );
             if !line.is_empty() {
+                if !needles.is_empty() {
+                    rendered_events.push(lines.len());
+                }
                 lines.push(line);
             }
         }
@@ -272,7 +369,8 @@ pub fn show(
     if let Some(p) = &opts.output {
         return Ok(artifact(ctx.expand(&p.to_string_lossy()), text, false));
     }
-    if text.chars().count() <= 20000 || opts.full_stdout {
+    let len = text.chars().count();
+    if len <= SHOW_STDOUT_BUDGET || opts.full_stdout {
         return Ok(CommandOutput {
             stdout: text,
             ..Default::default()
@@ -281,7 +379,15 @@ pub fn show(
     let path = ctx
         .out_dir
         .join(format!("{}-{}.md", s(row, "harness"), s(row, "id")));
-    let len = text.chars().count();
+    if !needles.is_empty() {
+        let events = rendered_events.into_iter().map(|i| lines[i].as_str());
+        let stdout = grep_spill(events, &needles, len, &path);
+        return Ok(CommandOutput {
+            stdout,
+            artifacts: vec![(path, text)],
+            ..Default::default()
+        });
+    }
     let mut result = artifact(path.clone(), text, true);
     let mut index = vec![
         header(ctx, row),

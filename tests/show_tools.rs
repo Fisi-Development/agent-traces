@@ -83,6 +83,55 @@ fn tools_only_prints_calls_and_results_without_prose() {
 }
 
 #[test]
+fn oversized_grep_prints_bounded_excerpts_and_saves_the_render() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join(".claude/projects/synthetic");
+    fs::create_dir_all(&dir).unwrap();
+    let passage = "before DeEp-MaTcH after";
+    let secret = format!("sk-{}", "synthetic".repeat(4));
+    let matching_line = format!("{} {passage} {secret}", "İé".repeat(10_500));
+    let prompt = format!("{matching_line}\n{}", "another deep-match\n".repeat(150));
+    fs::write(
+        dir.join("grep-budget-fixture.jsonl"),
+        lines(&[json!({
+            "type": "user",
+            "timestamp": TIME,
+            "cwd": temp.path(),
+            "message": { "content": prompt }
+        })]),
+    )
+    .unwrap();
+
+    let (code, out, err) = run(
+        temp.path(),
+        &[
+            "show",
+            "grep-budget-fixture",
+            "--grep",
+            "deep-match",
+            "--full",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(out.chars().count() <= 20_000);
+    assert!(out.contains(passage), "{out}");
+    assert!(out.contains("<redacted>"), "{out}");
+    assert!(!out.contains(&secret));
+    assert!(!out.contains("--grep"), "{out}");
+    assert!(out.contains("More matches in the saved render"), "{out}");
+
+    let render = temp
+        .path()
+        .join("out")
+        .join("claude-grep-budget-fixture.md");
+    assert!(out.contains(&render.display().to_string()), "{out}");
+    let saved = fs::read_to_string(render).unwrap();
+    assert!(saved.chars().count() > 20_000);
+    assert!(saved.contains(&matching_line.replace(&secret, "<redacted>")));
+    assert_eq!(saved.matches("another deep-match").count(), 150);
+}
+
+#[test]
 fn json_gives_turns_and_paired_tool_events() {
     let temp = tempfile::tempdir().unwrap();
     session(temp.path());
