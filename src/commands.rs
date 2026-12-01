@@ -128,6 +128,12 @@ fn show_event_json(event: &Event, full: bool) -> Value {
             }
             out.insert("error".into(), json!(event.error));
         }
+        // A tool hook's notice names the call it fired on.
+        "notice" => {
+            if let Some(id) = &event.tool_use_id {
+                out.insert("call_id".into(), json!(id));
+            }
+        }
         "assistant" => {
             if let Some(phase) = &event.phase {
                 out.insert("phase".into(), json!(phase));
@@ -1500,6 +1506,16 @@ mod tests {
             assert!(out.stdout.contains("[notice] original user context"));
             assert!(out.stdout.contains("- turns: 1\n"));
         }
+    }
+    #[test]
+    fn show_json_notice_names_its_tool_call() {
+        let mut hook = Event::new("notice", "[hook PreToolUse:Bash] check first", None);
+        hook.tool_use_id = Some("toolu_01X".into());
+        let json = show_event_json(&hook, true);
+        assert_eq!(json["role"], "notice");
+        assert_eq!(json["call_id"], "toolu_01X");
+        let plain = show_event_json(&Event::new("notice", "context", None), true);
+        assert!(plain.get("call_id").is_none());
     }
     #[test]
     fn show_filter_and_spill_are_observable() {

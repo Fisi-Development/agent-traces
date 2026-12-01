@@ -420,7 +420,8 @@ pub fn render_event_with_ids(e: &Event, full: bool, results: bool, show_ids: boo
             })
         ),
         "notice" => format!(
-            "{ts}   [notice] {}",
+            "{ts}   [notice]{} {}",
+            call_id(show_ids, e.tool_use_id.as_deref()),
             redact(&if full {
                 e.text.clone()
             } else {
@@ -609,6 +610,19 @@ mod tests {
                 format!("        [notice] {full_body}")
             );
         }
+    }
+    #[test]
+    fn full_hook_notices_tag_their_call_id() {
+        let mut e = Event::new("notice", "[hook PreToolUse:Bash] check first", None);
+        e.tool_use_id = Some("toolu_01HOOK".into());
+        assert_eq!(
+            render_event(&e, true, false),
+            "        [notice] [toolu_01HOOK] [hook PreToolUse:Bash] check first"
+        );
+        assert_eq!(
+            render_event(&e, false, false),
+            "        [notice] [hook PreToolUse:Bash] check first"
+        );
     }
     #[test]
     fn full_tool_calls_keep_the_input_verbatim_and_tag_call_ids() {

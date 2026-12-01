@@ -590,6 +590,15 @@ impl StoreAdapter for Claude {
         Ok(homes.iter().map(|h|{let files=top_files(ctx, h);json!({"harness":"claude","path":ctx.tilde(h),"sessions":files.len(),"newest":files.iter().filter_map(|p|mtime(p)).max().map(iso),"index":"projects/<cwd-slug>/<session>.jsonl (no index; scan files)","notes":format!("history.jsonl is a typed-prompt log only (misses SDK/T3/subagent prompts){}",if shared>0{format!("; {shared} sessions exist as copies in more than one home (listed once)")}else{String::new()})})}).collect())
     }
 }
+/// The tool call a hook attachment fired on. Claude Code also writes
+/// synthetic ids there: `<call>-context` for a call's context, and names
+/// such as `repl-hook-feedback-limit` that belong to no call.
+fn hook_call_id(raw: &str) -> Option<String> {
+    let id = raw.strip_suffix("-context").unwrap_or(raw);
+    let rest = id.strip_prefix("toolu_")?;
+    (!rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .then(|| id.to_owned())
+}
 pub(crate) fn record_events(r: &Value) -> Vec<Event> {
     let ts = parse_ts(&r["timestamp"]);
     let mut out = vec![];
@@ -767,6 +776,34 @@ pub(crate) fn record_events(r: &Value) -> Vec<Event> {
                 }
             }
         }
+        // Hook output the model saw: a hook's additionalContext, recorded as
+        // an attachment with its hook name and, for tool hooks, the call it
+        // fired on. The same text reaches the request as a system blob, but
+        // blobs are deduplicated and carry no time or call, so read it here.
+        "attachment" if s(&r["attachment"], "type") == "hook_additional_context" => {
+            let a = &r["attachment"];
+            let text = match a["content"].as_array() {
+                Some(parts) => parts
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                None => a["content"].as_str().unwrap_or_default().to_owned(),
+            };
+            if !text.trim().is_empty() {
+                let hook = s(a, "hookName");
+                let label = if hook.is_empty() { "hook" } else { hook };
+                let mut e = Event::new("notice", format!("[hook {label}] {text}"), ts);
+                let event = match s(a, "hookEvent") {
+                    "" => hook.split(':').next().unwrap_or_default(),
+                    ev => ev,
+                };
+                if event.contains("ToolUse") {
+                    e.tool_use_id = hook_call_id(s(a, "toolUseID"));
+                }
+                out.push(e);
+            }
+        }
         _ => {}
     }
     out
@@ -801,6 +838,58 @@ mod tests {
         assert_eq!(events[0].role, "result");
         assert!(events[0].error);
         assert_eq!(events[1].text, "hello\n[image]");
+    }
+    #[test]
+    fn hook_additional_context_becomes_a_notice_on_its_call() {
+        // Shape as Claude Code 2.1.333 records it (session line, trimmed).
+        let tool_hook = record_events(&json!({"type":"attachment",
+            "timestamp":"2026-12-01T16:13:15.586Z",
+            "attachment":{"type":"hook_additional_context",
+                "content":["[library] STALE MODEL: this delegate_task launches gpt-6.1-sol"],
+                "hookName":"PreToolUse:mcp__t3-code__delegate_task",
+                "toolUseID":"toolu_01Ecs","hookEvent":"PreToolUse"}}));
+        assert_eq!(tool_hook.len(), 1);
+        assert_eq!(tool_hook[0].role, "notice");
+        assert_eq!(
+            tool_hook[0].text,
+            "[hook PreToolUse:mcp__t3-code__delegate_task] [library] STALE MODEL: this delegate_task launches gpt-6.1-sol"
+        );
+        assert_eq!(tool_hook[0].tool_use_id.as_deref(), Some("toolu_01Ecs"));
+        assert!(tool_hook[0].ts.is_some());
+        // SessionStart records its event name as the toolUseID; it is no call.
+        let session = record_events(&json!({"type":"attachment",
+            "attachment":{"type":"hook_additional_context","content":["one","two"],
+                "hookName":"SessionStart","toolUseID":"SessionStart","hookEvent":"SessionStart"}}));
+        assert_eq!(session.len(), 1);
+        assert_eq!(session[0].text, "[hook SessionStart] one\ntwo");
+        assert_eq!(session[0].tool_use_id, None);
+        // Synthetic PostToolUse ids: a call's context joins its call; a
+        // feedback-limit notice names no call.
+        let post = |id: &str| {
+            record_events(&json!({"type":"attachment",
+                "attachment":{"type":"hook_additional_context","content":["x"],
+                    "hookName":"PostToolUse:Bash","toolUseID":id,"hookEvent":"PostToolUse"}}))
+            .remove(0)
+            .tool_use_id
+        };
+        assert_eq!(
+            post("toolu_01Test-context").as_deref(),
+            Some("toolu_01Test")
+        );
+        assert_eq!(post("repl-hook-feedback-limit"), None);
+        // Bedrock ids carry a provider segment.
+        assert_eq!(
+            post("toolu_bdrk_01SnXQc6YVWD8Dom5jz7KhHy-context").as_deref(),
+            Some("toolu_bdrk_01SnXQc6YVWD8Dom5jz7KhHy")
+        );
+        assert_eq!(post("toolu_"), None);
+        // Other attachments and empty context stay out.
+        for other in [
+            json!({"type":"attachment","attachment":{"type":"hook_success","hookName":"PreToolUse:Bash","toolUseID":"t","content":""}}),
+            json!({"type":"attachment","attachment":{"type":"hook_additional_context","content":[" "],"hookName":"PreToolUse:Bash","toolUseID":"t"}}),
+        ] {
+            assert!(record_events(&other).is_empty());
+        }
     }
     #[test]
     fn instruction_snapshots_become_notices() {
