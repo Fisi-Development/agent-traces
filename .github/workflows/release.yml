@@ -73,7 +73,11 @@ jobs:
       - name: Python venv
         run: |
           if [ "$RUNNER_OS" = Windows ]; then py=python; bin=Scripts; else py=python3; bin=bin; fi
-          "$py" -m venv "$RUNNER_TEMP/py"
+          # A Debian/Ubuntu python3 without python3-venv has no ensurepip; uv makes the venv then.
+          if ! "$py" -m venv "$RUNNER_TEMP/py"; then
+            rm -rf "$RUNNER_TEMP/py"
+            uv venv --seed --python "$(command -v "$py")" "$RUNNER_TEMP/py"
+          fi
           echo "$RUNNER_TEMP/py/$bin" >> "$GITHUB_PATH"
       - run: rustup target add ${{ matrix.target }}
       # The target's own tests (the Intel macOS ones under Rosetta).
