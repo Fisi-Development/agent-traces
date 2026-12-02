@@ -398,6 +398,14 @@ impl T3 {
         }).collect())
     }
 }
+/// A T3 row stays through `--since` when its last user message is in the
+/// window, or when it names a provider session: a long unattended run keeps
+/// writing its provider transcript after the last prompt, and `core::gather`
+/// needs the T3 row to link that provider row. gather's own recheck after
+/// `merge_t3` drops the T3 rows that linked to nothing in the window.
+fn keep_since(row: &Session, since: DateTime<Utc>) -> bool {
+    parse_ts(&row["updated"]).is_some_and(|t| t >= since) || db::truth(&row["provider_id"])
+}
 pub fn provider_id(driver: &str, cursor: &str, thread: &str) -> Value {
     let cur: Value = serde_json::from_str(cursor).unwrap_or(Value::Null);
     match driver {
@@ -435,21 +443,14 @@ impl StoreAdapter for T3 {
         since: Option<DateTime<Utc>>,
         _subagents: bool,
     ) -> Result<Vec<Session>> {
-        if let Some(con) = Self::open_v2(ctx)? {
-            let mut rows = self.merged(ctx, &con)?;
-            if let Some(since) = since {
-                rows.retain(|r| parse_ts(&r["updated"]).is_some_and(|t| t >= since));
-            }
-            return Ok(rows);
+        let mut rows = match Self::open_v2(ctx)? {
+            Some(con) => self.merged(ctx, &con)?,
+            None => self.query_v1(ctx, "", &[])?,
+        };
+        if let Some(since) = since {
+            rows.retain(|r| keep_since(r, since));
         }
-        match since {
-            Some(t) => self.query_v1(
-                ctx,
-                "and coalesce(t.latest_user_message_at,t.updated_at)>=?",
-                &[json!(t.format("%Y-%m-%dT%H:%M:%S").to_string())],
-            ),
-            None => self.query_v1(ctx, "", &[]),
-        }
+        Ok(rows)
     }
     fn resolve(&self, ctx: &Context, id: &str) -> Result<Vec<Session>> {
         if let Some(con) = Self::open_v2(ctx)? {

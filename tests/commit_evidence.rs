@@ -592,9 +592,9 @@ fn unchecked_missing_revision_and_invalid_arguments() {
     assert!(claim(&doc, "mention")["abbrev_unique"].is_null());
 }
 
-#[test]
-fn provider_and_t3_sources_merge_under_the_thread_address() {
-    let f = Fixture::new();
+/// A Claude session that ran the commit, under a T3 v1 thread whose last user
+/// message is at `last_user`.
+fn t3_thread_over_native(f: &Fixture, last_user: &str) {
     f.call(
         "native",
         "git commit -m synthetic",
@@ -614,17 +614,17 @@ CREATE TABLE provider_session_runtime(thread_id TEXT,provider_name TEXT,provider
 CREATE TABLE projection_thread_messages(thread_id TEXT,role TEXT,text TEXT,created_at TEXT);
 CREATE TABLE projection_thread_activities(thread_id TEXT,kind TEXT,summary TEXT,payload_json TEXT,created_at TEXT);
 INSERT INTO provider_session_runtime VALUES('thread','claude',NULL,'{\"resume\":\"native\"}','ended');").unwrap();
-    db.execute("INSERT INTO projection_threads VALUES('thread','Synthetic','main',?1,?2,?2,?2,'{}',NULL,NULL,'p')",rusqlite::params![f.repo.to_str().unwrap(),TIME]).unwrap();
+    db.execute("INSERT INTO projection_threads VALUES('thread','Synthetic','main',?1,?2,?2,?2,'{}',NULL,NULL,'p')",rusqlite::params![f.repo.to_str().unwrap(),last_user]).unwrap();
     db.execute(
         "INSERT INTO projection_thread_messages VALUES('thread','user',?1,?2)",
         rusqlite::params![f.sha(), TIME],
     )
     .unwrap();
-    drop(db);
-    let (doc, code, stderr) = f.run(f.sha(), &[]);
-    assert_eq!(code, 0, "{stderr}");
+}
+
+fn assert_merged_under_thread(doc: &Value) {
     let candidates = doc["candidates"].as_array().unwrap();
-    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates.len(), 1, "{doc:#}");
     let c = &candidates[0];
     assert_eq!(c["session"]["address"], "t3:thread@fixture-host");
     assert_eq!(
@@ -639,6 +639,88 @@ INSERT INTO provider_session_runtime VALUES('thread','claude',NULL,'{\"resume\":
             .unwrap()
             .ends_with("state.sqlite")
     }));
+}
+
+#[test]
+fn provider_and_t3_sources_merge_under_the_thread_address() {
+    let f = Fixture::new();
+    t3_thread_over_native(&f, TIME);
+    let (doc, code, stderr) = f.run(f.sha(), &[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_merged_under_thread(&doc);
+}
+
+/// A long unattended run: the thread's last user message is before --since,
+/// but its provider session ran the commit inside the window.
+#[test]
+fn t3_source_stays_when_its_last_user_message_is_before_since() {
+    let f = Fixture::new();
+    t3_thread_over_native(&f, "2026-10-01T00:00:00Z");
+    let (doc, code, stderr) = f.run(f.sha(), &["--since", "2026-10-19"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_merged_under_thread(&doc);
+}
+
+/// The same long run under a T3 orchestrator v2 thread (statev2.sqlite only):
+/// the commit search reads the v2 transcript too.
+#[test]
+fn t3_v2_source_stays_when_its_last_user_message_is_before_since() {
+    let f = Fixture::new();
+    f.call(
+        "native",
+        "git commit -m synthetic",
+        Some(&format!("[main {}] synthetic", f.sha())),
+        false,
+        true,
+        &f.repo,
+        TIME,
+    );
+    let dir = f.home().join(".t3/userdata");
+    fs::create_dir_all(&dir).unwrap();
+    let db = rusqlite::Connection::open(dir.join("statev2.sqlite")).unwrap();
+    db.execute_batch("PRAGMA journal_mode=WAL;
+CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT,project_id TEXT,title TEXT,active_provider_thread_id TEXT,created_at TEXT,updated_at TEXT,archived_at TEXT,deleted_at TEXT,payload_json TEXT,provider_instance_id TEXT);
+CREATE TABLE projection_projects(project_id TEXT,workspace_root TEXT);
+CREATE TABLE orchestration_v2_projection_provider_threads(provider_thread_id TEXT,thread_id TEXT,updated_at TEXT,payload_json TEXT,driver TEXT);
+CREATE TABLE orchestration_v2_projection_runs(thread_id TEXT,ordinal INTEGER,status TEXT);
+CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT,role TEXT,created_at TEXT,payload_json TEXT);
+CREATE TABLE orchestration_v2_projection_turn_items(thread_id TEXT,type TEXT,status TEXT,updated_at TEXT,payload_json TEXT);
+INSERT INTO orchestration_v2_projection_provider_threads VALUES('pt','mcp:thread','2026-10-01T00:00:00Z','{\"nativeThreadRef\":{\"driver\":\"claudeAgent\",\"nativeId\":\"native\"}}','claudeAgent');
+INSERT INTO orchestration_v2_projection_messages VALUES('mcp:thread','user','2026-10-01T00:00:00Z','{\"text\":\"start the long run\"}');").unwrap();
+    db.execute(
+        "INSERT INTO projection_projects VALUES('p',?1)",
+        rusqlite::params![f.repo.to_str().unwrap()],
+    )
+    .unwrap();
+    db.execute("INSERT INTO orchestration_v2_projection_threads VALUES('mcp:thread','p','Synthetic','pt','2026-10-01T00:00:00Z','2026-10-01T00:00:00Z',NULL,NULL,'{}',NULL)", []).unwrap();
+    db.execute(
+        "INSERT INTO orchestration_v2_projection_messages VALUES('mcp:thread','assistant',?1,?2)",
+        rusqlite::params![
+            TIME,
+            serde_json::json!({"text": format!("committed {}", f.sha())}).to_string()
+        ],
+    )
+    .unwrap();
+    drop(db);
+    let (doc, code, stderr) = f.run(f.sha(), &["--since", "2026-10-19"]);
+    assert_eq!(code, 0, "{stderr}");
+    let candidates = doc["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 1, "{doc:#}");
+    let c = &candidates[0];
+    assert_eq!(c["session"]["address"], "t3:mcp:thread@fixture-host");
+    assert_eq!(
+        c["session"]["provider_address"],
+        "claude:native@fixture-host"
+    );
+    assert!(
+        c["claims"].as_array().unwrap().iter().any(|claim| {
+            claim["source"]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("statev2.sqlite")
+        }),
+        "{c:#}"
+    );
 }
 
 #[test]

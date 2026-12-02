@@ -186,15 +186,45 @@ fn sql_candidates(
     terms: &[String],
     roles: &[&str],
 ) -> Result<HashSet<String>> {
-    let path = if harness == "t3" {
-        ctx.home.join(".t3").join("userdata").join("state.sqlite")
-    } else {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| ctx.home.join(".local").join("share"))
-            .join("opencode")
-            .join("opencode.db")
-    };
+    if harness == "t3" {
+        // T3 keeps v1 threads in state.sqlite and orchestrator v2 threads in
+        // statev2.sqlite; a thread's transcript lives in one of them. Each
+        // store reports its own error and keeps the other store's matches.
+        let dir = ctx.home.join(".t3").join("userdata");
+        let mut ids = HashSet::new();
+        for (file, v2) in [("state.sqlite", false), ("statev2.sqlite", true)] {
+            let path = dir.join(file);
+            if !path.exists() {
+                continue;
+            }
+            let found = crate::storage::sqlite::open(ctx, harness, &path).and_then(|con| {
+                if v2
+                    && !crate::storage::sqlite::table_exists(
+                        &con,
+                        "orchestration_v2_projection_messages",
+                    )?
+                {
+                    return Ok(HashSet::new());
+                }
+                t3_candidates(&con, v2, terms, roles)
+            });
+            match found {
+                Ok(found) => ids.extend(found),
+                Err(e) => ctx.diagnostic(
+                    "store_unreadable",
+                    Some(harness),
+                    Some(&path),
+                    e.to_string(),
+                ),
+            }
+        }
+        return Ok(ids);
+    }
+    let path = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| ctx.home.join(".local").join("share"))
+        .join("opencode")
+        .join("opencode.db");
     if !path.exists() {
         return Ok(HashSet::new());
     }
@@ -207,46 +237,78 @@ fn sql_candidates(
     };
     let likes: Vec<String> = terms.iter().map(|t| format!("%{t}%")).collect();
     let mut ids = HashSet::new();
-    if harness == "t3" {
-        let mut msg_roles = Vec::new();
-        if roles.iter().any(|r| matches!(*r, "prompt" | "command")) {
-            msg_roles.push("user".to_owned());
-        }
-        if roles.contains(&"assistant") {
-            msg_roles.push("assistant".to_owned());
-        }
-        if !msg_roles.is_empty() {
-            let sql = format!(
-                "select distinct thread_id from projection_thread_messages where role in ({}) and {}",
-                vec!["?"; msg_roles.len()].join(","),
-                vec!["text like ?"; terms.len()].join(" and ")
-            );
-            msg_roles.extend(likes.clone());
-            ids.extend(query(&sql, msg_roles)?);
-        }
-        if roles.iter().any(|r| matches!(*r, "tool" | "result")) {
-            ids.extend(query(&format!("select distinct thread_id from projection_thread_activities where kind='tool.completed' and {}",vec!["payload_json like ?";terms.len()].join(" and ")),likes)?);
-        }
+    let types = if roles.iter().all(|r| matches!(*r, "prompt" | "command")) {
+        vec!["user"]
     } else {
-        let types = if roles.iter().all(|r| matches!(*r, "prompt" | "command")) {
-            vec!["user"]
+        vec!["user", "assistant", "synthetic", "system"]
+    };
+    let sql = format!(
+        "select distinct session_id from session_message where type in ({}) and data like ?",
+        vec!["?"; types.len()].join(",")
+    );
+    for (i, like) in likes.into_iter().enumerate() {
+        let mut args: Vec<String> = types.iter().map(|t| t.to_string()).collect();
+        args.push(like);
+        let got = query(&sql, args)?;
+        if i == 0 {
+            ids = got;
         } else {
-            vec!["user", "assistant", "synthetic", "system"]
-        };
-        let sql = format!(
-            "select distinct session_id from session_message where type in ({}) and data like ?",
-            vec!["?"; types.len()].join(",")
-        );
-        for (i, like) in likes.into_iter().enumerate() {
-            let mut args: Vec<String> = types.iter().map(|t| t.to_string()).collect();
-            args.push(like);
-            let got = query(&sql, args)?;
-            if i == 0 {
-                ids = got;
-            } else {
-                ids.retain(|id| got.contains(id));
-            }
+            ids.retain(|id| got.contains(id));
         }
+    }
+    Ok(ids)
+}
+/// T3 threads whose messages or completed tools hold every term, from the
+/// v1 (`state.sqlite`) or v2 (`statev2.sqlite`) projection tables.
+fn t3_candidates(
+    con: &rusqlite::Connection,
+    v2: bool,
+    terms: &[String],
+    roles: &[&str],
+) -> Result<HashSet<String>> {
+    let query = |sql: &str, args: Vec<String>| -> Result<HashSet<String>> {
+        Ok(con
+            .prepare(sql)?
+            .query_map(params_from_iter(args), |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    };
+    let likes: Vec<String> = terms.iter().map(|t| format!("%{t}%")).collect();
+    let (messages, text, tools) = if v2 {
+        (
+            "orchestration_v2_projection_messages",
+            "payload_json",
+            "select distinct thread_id from orchestration_v2_projection_turn_items where type in ('command_execution','dynamic_tool','file_change','file_search','web_search') and status in ('completed','failed')",
+        )
+    } else {
+        (
+            "projection_thread_messages",
+            "text",
+            "select distinct thread_id from projection_thread_activities where kind='tool.completed'",
+        )
+    };
+    let mut ids = HashSet::new();
+    let mut msg_roles = Vec::new();
+    if roles.iter().any(|r| matches!(*r, "prompt" | "command")) {
+        msg_roles.push("user".to_owned());
+    }
+    if roles.contains(&"assistant") {
+        msg_roles.push("assistant".to_owned());
+    }
+    if !msg_roles.is_empty() {
+        let sql = format!(
+            "select distinct thread_id from {messages} where role in ({}) and {}",
+            vec!["?"; msg_roles.len()].join(","),
+            vec![format!("{text} like ?"); terms.len()].join(" and ")
+        );
+        msg_roles.extend(likes.clone());
+        ids.extend(query(&sql, msg_roles)?);
+    }
+    if roles.iter().any(|r| matches!(*r, "tool" | "result")) {
+        let sql = format!(
+            "{tools} and {}",
+            vec!["payload_json like ?"; terms.len()].join(" and ")
+        );
+        ids.extend(query(&sql, likes)?);
     }
     Ok(ids)
 }
@@ -955,5 +1017,63 @@ mod sql_tests {
             HashSet::from(["same".into()])
         );
         writer.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn t3_prefilter_reads_the_v2_store_beside_v1() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join(".t3").join("userdata");
+        std::fs::create_dir_all(&dir).unwrap();
+        rusqlite::Connection::open(dir.join("state.sqlite")).unwrap().execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE projection_thread_messages(thread_id TEXT,role TEXT,text TEXT); CREATE TABLE projection_thread_activities(thread_id TEXT,kind TEXT,payload_json TEXT); INSERT INTO projection_thread_messages VALUES ('v1','user','alpha beta');").unwrap();
+        rusqlite::Connection::open(dir.join("statev2.sqlite")).unwrap().execute_batch(r#"PRAGMA journal_mode=WAL; CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT,role TEXT,payload_json TEXT); CREATE TABLE orchestration_v2_projection_turn_items(thread_id TEXT,type TEXT,status TEXT,payload_json TEXT); INSERT INTO orchestration_v2_projection_messages VALUES ('v2','user','{"text":"alpha beta"}'),('v2-split','user','{"text":"alpha"}'),('v2-split','user','{"text":"beta"}'),('v2-reply','assistant','{"text":"alpha beta"}'); INSERT INTO orchestration_v2_projection_turn_items VALUES ('v2-tool','command_execution','completed','{"output":"alpha beta"}'),('v2-running','command_execution','running','{"output":"alpha beta"}');"#).unwrap();
+        let mut ctx = Context::from_env();
+        ctx.home = temp.path().to_owned();
+        let terms = vec!["alpha".into(), "beta".into()];
+        assert_eq!(
+            sql_candidates(&ctx, "t3", &terms, &["prompt"]).unwrap(),
+            HashSet::from(["v1".into(), "v2".into()])
+        );
+        assert_eq!(
+            sql_candidates(&ctx, "t3", &terms, &["assistant"]).unwrap(),
+            HashSet::from(["v2-reply".into()])
+        );
+        assert_eq!(
+            sql_candidates(&ctx, "t3", &terms, &["tool"]).unwrap(),
+            HashSet::from(["v2-tool".into()])
+        );
+    }
+
+    #[test]
+    fn a_broken_t3_store_keeps_the_other_stores_matches() {
+        let terms = vec!["alpha".into()];
+        let v1 = "PRAGMA journal_mode=WAL; CREATE TABLE projection_thread_messages(thread_id TEXT,role TEXT,text TEXT); CREATE TABLE projection_thread_activities(thread_id TEXT,kind TEXT,payload_json TEXT); INSERT INTO projection_thread_messages VALUES ('v1','user','alpha');";
+        let v2 = r#"PRAGMA journal_mode=WAL; CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT,role TEXT,payload_json TEXT); CREATE TABLE orchestration_v2_projection_turn_items(thread_id TEXT,type TEXT,status TEXT,payload_json TEXT); INSERT INTO orchestration_v2_projection_messages VALUES ('v2','user','{"text":"alpha"}');"#;
+        // An empty v1 store, then a v2 store missing its turn-items table.
+        let broken_v2 = "PRAGMA journal_mode=WAL; CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT,role TEXT,payload_json TEXT);";
+        for (v1_sql, v2_sql, want) in [
+            ("PRAGMA journal_mode=WAL;", v2, "v2"),
+            (v1, broken_v2, "v1"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().join(".t3").join("userdata");
+            std::fs::create_dir_all(&dir).unwrap();
+            rusqlite::Connection::open(dir.join("state.sqlite"))
+                .unwrap()
+                .execute_batch(v1_sql)
+                .unwrap();
+            rusqlite::Connection::open(dir.join("statev2.sqlite"))
+                .unwrap()
+                .execute_batch(v2_sql)
+                .unwrap();
+            let mut ctx = Context::from_env();
+            ctx.home = temp.path().to_owned();
+            assert_eq!(
+                sql_candidates(&ctx, "t3", &terms, &["prompt", "tool"]).unwrap(),
+                HashSet::from([want.into()])
+            );
+            let diagnostics = ctx.diagnostics.borrow();
+            assert_eq!(diagnostics.len(), 1, "{want}");
+            assert_eq!(diagnostics[0].code, "store_unreadable");
+        }
     }
 }

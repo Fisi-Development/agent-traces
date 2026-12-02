@@ -737,6 +737,9 @@ pub fn run(
     core::exclude_self(ctx, &mut rows);
     // gather attaches the T3 address to provider rows and hides the T3 row.
     // Restore those native sources for evidence so both transcripts contribute.
+    // The provider row already passed the window, so the T3 row is not held to
+    // --since: its `updated` is the last user message, which a long unattended
+    // run leaves behind.
     let threads: HashSet<_> = rows
         .iter()
         .map(|r| s(r, "t3_thread").to_owned())
@@ -753,9 +756,6 @@ pub fn run(
                         .cwd
                         .as_ref()
                         .is_none_or(|cwd| core::cwd_match(ctx, s(r, "cwd"), cwd))
-                    && filters
-                        .since
-                        .is_none_or(|since| parse_ts(&r["updated"]).is_none_or(|t| t >= since))
                     && filters
                         .until
                         .is_none_or(|until| parse_ts(&r["started"]).unwrap_or(ctx.now) <= until)

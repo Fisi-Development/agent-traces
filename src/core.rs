@@ -63,12 +63,22 @@ pub fn merge_t3(rows: Vec<Session>) -> Vec<Session> {
     for (i, p) in others.iter().enumerate() {
         index.insert((s(p, "harness").to_owned(), s(p, "id").to_owned()), i);
     }
+    // When several T3 threads ran one provider session, the most recently
+    // active thread keeps the link (index in `others` -> its `updated`).
+    let mut linked: std::collections::HashMap<usize, Option<DateTime<Utc>>> =
+        std::collections::HashMap::new();
     for r in t3 {
         let key = (
             s(&r, "provider").to_owned(),
             s(&r, "provider_id").to_owned(),
         );
-        if let Some(target) = index.get(&key).map(|&i| &mut others[i]) {
+        if let Some(&i) = index.get(&key) {
+            let updated = parse_ts(&r["updated"]);
+            if linked.get(&i).is_some_and(|&held| held > updated) {
+                continue;
+            }
+            linked.insert(i, updated);
+            let target = &mut others[i];
             target["t3_thread"] = r["id"].clone();
             target["t3_title"] = r["title"].clone();
             target["provider_instance"] = r["provider_instance"].clone();
@@ -135,8 +145,10 @@ pub fn gather(ctx: &Context, filters: &Filters) -> Result<Vec<Session>> {
     // Adapters prefilter on file mtime, which moves when a harness appends an
     // undated metadata line to an old session. `--since` means last recorded
     // activity, so recheck it against `updated`.
+    // A T3 row left unlinked here passed the adapter only as a link candidate
+    // (see `adapters::t3::keep_since`), so it needs a dated `updated` in the window.
     if let Some(since) = filters.since {
-        rows.retain(|r| parse_ts(&r["updated"]).is_none_or(|d| d >= since));
+        rows.retain(|r| parse_ts(&r["updated"]).map_or(s(r, "harness") != "t3", |d| d >= since));
     }
     if let Some(until) = filters.until {
         rows.retain(|r| parse_ts(&r["started"]).unwrap_or(ctx.now) <= until);
@@ -848,5 +860,28 @@ mod merge_t3_tests {
         assert_eq!(out.len(), 3);
         assert!(out[0].get("t3_thread").is_none());
         assert_eq!(out[1]["t3_thread"], "late");
+    }
+    #[test]
+    fn the_most_recently_active_thread_keeps_a_shared_provider_link() {
+        let dated = |id: &str, updated: Value| {
+            let mut r = t3(id, "claude", "a");
+            r["updated"] = updated;
+            r
+        };
+        for order in [["new", "old"], ["old", "new"]] {
+            let mut rows = vec![json!({"harness":"claude","id":"a"})];
+            for id in order {
+                let when = if id == "new" {
+                    "2026-11-09T00:00:00Z"
+                } else {
+                    "2026-11-01T00:00:00Z"
+                };
+                rows.push(dated(id, json!(when)));
+            }
+            rows.push(dated("undated", Value::Null));
+            let out = merge_t3(rows);
+            assert_eq!(out.len(), 1, "{order:?}");
+            assert_eq!(out[0]["t3_thread"], "new", "{order:?}");
+        }
     }
 }

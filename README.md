@@ -198,7 +198,10 @@ used.
 `--since` and `--until` select sessions by recorded activity: `--since` keeps a
 session whose last timestamped event is at or after the cutoff, and `--until`
 one that started at or before it. File modification time is only a prefilter,
-because harnesses append undated metadata to old sessions. `failures` also
+because harnesses append undated metadata to old sessions. A T3 thread counts
+as active while its provider session is: from 0.4.18 a long unattended run whose
+last user message is before the cutoff still links its provider row to its
+`t3:<thread>` address, in `ls`, `find` and `commit`. `failures` also
 scores only the events inside that window, so a session resumed this week does
 not carry last month's errors into this week's ranking. Pass `--all-events` to
 score whole sessions. A score ranks candidates for reading; it is not a failure
