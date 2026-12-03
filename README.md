@@ -192,8 +192,11 @@ printed in the summary and again as the last line. `show --tools-only` keeps onl
 tool calls and their results, shows call ids even in compact mode, and conflicts
 with `--no-tools`; `--full` still selects verbatim inputs and full result bodies.
 `show --json` emits one JSON document containing the session row, `turns_total`,
-and the selected turns with their filtered events. Tool input is a summary string
-unless `--full` selects the redacted raw value. JSON over 20,000 characters spills
+and the selected turns with their filtered events. `show --help` lists the keys
+the document and its events carry, by role: `error` marks a failed result, and a tool call and its result can be
+joined when both carry `call_id`. The session row follows `ls --json`. Tool
+input, when recorded, is a summary string unless `--full` selects the redacted
+raw value. JSON over 20,000 characters spills
 to a `.json` file and prints a JSON locator unless `--full-stdout` or `-o PATH` is
 used.
 

@@ -19,6 +19,31 @@ use std::{
 
 const SHOW_STDOUT_BUDGET: usize = 20_000;
 
+/// `show --help` text for the `--json` document. Every key `show_json` and
+/// `show_event_json` emit is named here in backticks; a unit test holds them
+/// together, so scripts need not print a document to learn its shape.
+pub const SHOW_JSON_HELP: &str = "\
+JSON (--json):
+  One document: {`session`, `turns_total`, `turns`}.
+  `session`     the session row in the `ls --json` shape (secrets redacted)
+  `turns_total` turns after notice filtering, before --turns/--tail/--grep;
+                --notices can add turns and shift turn numbers
+  `turns`       the selected turns: [{`turn` (1-based), `events`}]
+  Every event has `role`, `ts` (UTC, or null) and `text`; `name` when known.
+  Every result also has `error` (bool). Results appear with --results or
+  --tools-only, or when `error` is true; --no-tools drops tools and results.
+  Optional per role, present only when the store recorded them:
+    tool       `input` (summary string; the redacted raw value with --full)
+               and `call_id`
+    result     `call_id`; join a result to its tool call when both carry one
+    notice     `call_id` when a tool hook fired it (with --notices)
+    assistant  `phase` when the harness records one
+  --full lifts the clip on prompt, command, assistant, result and notice text;
+  system text stays one line of 300 characters. Over 20,000 characters the
+  document goes to a .json file and stdout gets a locator {`output` (its path),
+  `chars`, `turns_total`}; read the file at `output`, or pass --full-stdout or
+  -o PATH.";
+
 #[derive(Default, Debug)]
 pub struct CommandOutput {
     pub stdout: String,
@@ -1506,6 +1531,43 @@ mod tests {
             assert!(out.stdout.contains("[notice] original user context"));
             assert!(out.stdout.contains("- turns: 1\n"));
         }
+    }
+    #[test]
+    fn show_json_help_names_every_key_show_emits() {
+        let named = |key: &str| SHOW_JSON_HELP.contains(&format!("`{key}`"));
+        let mut keys = BTreeSet::new();
+        for role in ["prompt", "assistant", "tool", "result", "notice", "system", "command"] {
+            let mut event = Event::new(role, "t", None);
+            event.ts = Some(Utc::now());
+            event.name = Some("Bash".into());
+            event.input = Some(json!({"command":"ls"}));
+            event.id = Some("call_1".into());
+            event.tool_use_id = Some("call_1".into());
+            event.phase = Some("final".into());
+            event.error = true;
+            for full in [false, true] {
+                keys.extend(show_event_json(&event, full).as_object().unwrap().keys().cloned());
+            }
+        }
+        let ctx = Context::from_env();
+        let events = vec![Event::new("assistant", "x".repeat(20001), None)];
+        for full_stdout in [true, false] {
+            let opts = ShowOptions {
+                full: true,
+                json: true,
+                full_stdout,
+                ..Default::default()
+            };
+            let out = show(&ctx, &row(), &events, &opts).unwrap();
+            let doc: Value = serde_json::from_str(&out.stdout).unwrap();
+            keys.extend(doc.as_object().unwrap().keys().cloned());
+            if let Some(turns) = doc["turns"].as_array() {
+                keys.extend(turns[0].as_object().unwrap().keys().cloned());
+            }
+        }
+        let missing: Vec<_> = keys.iter().filter(|k| !named(k)).collect();
+        assert!(missing.is_empty(), "show --json emits keys its help does not name: {missing:?}");
+        assert!(keys.contains("call_id") && keys.contains("output") && keys.contains("phase"));
     }
     #[test]
     fn show_json_notice_names_its_tool_call() {

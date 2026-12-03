@@ -211,6 +211,7 @@ enum Command {
         #[arg(long)]
         all_events: bool,
     },
+    #[command(after_help = commands::SHOW_JSON_HELP)]
     Show {
         id: String,
         #[arg(long, allow_hyphen_values = true)]
@@ -232,7 +233,7 @@ enum Command {
         full: bool,
         #[arg(long)]
         full_stdout: bool,
-        /// Emit the selected turns as one JSON document
+        /// Emit the selected turns as one JSON document (shape below)
         #[arg(long)]
         json: bool,
         #[arg(long)]
