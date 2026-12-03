@@ -91,6 +91,7 @@ From 0.2.12, `agent-traces commit REV --repo DIR --json` reports read-only local
 session evidence for a commit, with paired tool results, repository comparison,
 and scan coverage. See [Commit evidence](docs/commit-evidence.md) for the JSON
 document, claim rules, and exit codes.
+When the commit resolves, `commit` defaults to sessions last active since one day before the earlier of its author and committer dates and prints the cutoff on stderr.
 
 From 0.2.10, `find -q "ticket-one" -q "ticket-two" --json` runs independent
 literal queries in one store discovery. Each JSON line is a group with `query`,
@@ -101,6 +102,7 @@ remain an AND search; they cannot be combined with `-q`. Grouped queries cannot
 be combined with `--ids` or `--schema-version`. With `--count`, each query prints
 `<total>\t<query>` on one line. Exit 1 means all queries missed; exit 0 means at
 least one matched.
+When neither `--since` nor `--until` is set, `find` prints the number of sessions it will search on stderr and suggests `--since` to narrow the scan.
 
 `agent-traces t3 state THREAD [THREAD ...] --json` reads metadata from the local
 T3 v2 store without transcript output: thread id, title, branch, worktree path,

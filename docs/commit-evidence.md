@@ -5,6 +5,7 @@ routing field; the consumer owns routing and liveness. Changing a field, a claim
 rules or the consumer rule needs a new version agreed with the consumer.
 
 Command (local, read-only, one host): `agent-traces commit REV [--repo DIR] [--since T] [--json]`
+Without `--since`, a resolved commit limits the scan to sessions last active at or after one day before the earlier of its author and committer dates and prints the cutoff on stderr.
 REV: 7-40 hex chars. `--repo` (default: the current directory when it is inside a git work tree) lets
 agent-traces resolve REV with local git and compare each session's cwd repository. Exit: 0 at least one
 `ran_commit` claim; 1 complete scan with no `ran_commit` (leads may still be listed); 2 error;

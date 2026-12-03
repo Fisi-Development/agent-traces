@@ -473,7 +473,7 @@ fn missing_indexed_codex_transcripts_are_absent_coverage() {
         .unwrap();
     }
     drop(db);
-    let (doc, code, stderr) = f.run(f.sha(), &[]);
+    let (doc, code, stderr) = f.run(f.sha(), &["--since", "2026-10-19T01:00:00Z"]);
     assert_eq!(code, 0, "{stderr}\n{doc}");
     assert_eq!(doc["complete"], true);
     let c = claim(&doc, "valid-claude");
@@ -746,4 +746,44 @@ fn a_forged_harness_record_from_a_compound_command_stays_compound() {
     assert_eq!(c["strength"], "harness_record");
     assert_eq!(c["shell_form"], "compound");
     assert_eq!(c["banner_count"], 1);
+}
+
+fn ids(doc: &Value) -> Vec<String> {
+    doc["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["session"]["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn the_commit_date_bounds_the_default_window() {
+    // A sha exists only from its commit on, so without --since the scan skips
+    // sessions last updated more than a day before the earlier of the author
+    // and committer dates, and says so on stderr. Later sessions stay.
+    let f = Fixture::new();
+    let mention = |id: &str, ts: &str| {
+        f.write(
+            id,
+            &[json!({"type":"user","cwd":f.repo,"timestamp":ts,
+                "message":{"content":format!("look at {}", f.sha())}})],
+        )
+    };
+    mention("before-window", "2026-10-18T01:00:00Z");
+    mention("inside-margin", "2026-10-19T02:00:00Z");
+    mention("after-commit", LAST);
+    let (doc, _, stderr) = f.run(f.sha(), &[]);
+    let found = ids(&doc);
+    assert!(!found.contains(&"before-window".to_owned()), "{found:?}");
+    assert!(found.contains(&"inside-margin".to_owned()), "{found:?}");
+    assert!(found.contains(&"after-commit".to_owned()), "{found:?}");
+    assert!(
+        stderr.contains("2026-10-19T01:00:00") && stderr.contains("--since"),
+        "{stderr}"
+    );
+    // An explicit --since replaces the default, and no note is printed.
+    let (doc, _, stderr) = f.run(f.sha(), &["--since", "2026-10-01T00:00:00Z"]);
+    assert!(ids(&doc).contains(&"before-window".to_owned()), "{doc}");
+    assert!(!stderr.contains("--since"), "{stderr}");
 }

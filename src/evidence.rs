@@ -85,6 +85,7 @@ struct Repository {
     path: Option<PathBuf>,
     common: Option<PathBuf>,
     commit: Value,
+    authored_at: Option<DateTime<Utc>>,
     matches: HashMap<String, &'static str>,
     unique: HashMap<String, bool>,
     warning: Option<String>,
@@ -96,6 +97,7 @@ impl Repository {
             path: None,
             common: None,
             commit: json!({"status":"unchecked","oid":null,"candidates":[],"committed_at":null}),
+            authored_at: None,
             matches: HashMap::new(),
             unique: HashMap::new(),
             warning: None,
@@ -134,8 +136,10 @@ impl Repository {
         this.commit["candidates"] = json!(commits);
         if commits.len() == 1 {
             this.commit["oid"] = json!(commits[0]);
-            let time = git(path, &["show", "-s", "--format=%cI", &commits[0]])?;
-            this.commit["committed_at"] = parse_ts(&json!(time)).map(stamp).into();
+            let dates = git(path, &["show", "-s", "--format=%cI%n%aI", &commits[0]])?;
+            let mut dates = dates.lines();
+            this.commit["committed_at"] = parse_ts(&json!(dates.next())).map(stamp).into();
+            this.authored_at = parse_ts(&json!(dates.next()));
         }
         Ok(this)
     }
@@ -732,6 +736,18 @@ pub fn run(
     }
     let rev_lower = rev.to_ascii_lowercase();
     let mut repo = Repository::new(repo, &rev_lower)?;
+    let mut stderr = String::new();
+    if filters.since.is_none()
+        && let Some(committed_at) = parse_ts(&repo.commit["committed_at"])
+    {
+        let first_date = committed_at.min(repo.authored_at.unwrap_or(committed_at));
+        let since = first_date - Duration::days(1);
+        filters.since = Some(since);
+        stderr = format!(
+            "commit: reading sessions last active since {} (one day before the commit); pass --since to widen\n",
+            since.to_rfc3339_opts(SecondsFormat::Secs, true)
+        );
+    }
     filters.subagents = true;
     let mut rows = core::gather(ctx, &filters)?;
     core::exclude_self(ctx, &mut rows);
@@ -872,7 +888,10 @@ pub fn run(
     } else {
         text_output(&doc)
     };
-    let mut stderr = repo.warning.map(|s| s + "\n").unwrap_or_default();
+    if let Some(warning) = repo.warning {
+        stderr.push_str(&warning);
+        stderr.push('\n');
+    }
     if !complete {
         stderr.push_str("warning: incomplete session-store coverage\n");
     }

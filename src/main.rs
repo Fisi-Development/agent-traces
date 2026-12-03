@@ -568,6 +568,12 @@ impl std::fmt::Display for StdoutWrite {
 }
 impl std::error::Error for StdoutWrite {}
 
+fn find_window_note(sessions: usize) -> String {
+    format!(
+        "find: searching all {sessions} sessions with no time window; pass --since (for example --since 7d) to narrow\n"
+    )
+}
+
 fn stdout_error(error: io::Error) -> anyhow::Error {
     StdoutWrite(error).into()
 }
@@ -840,29 +846,27 @@ fn execute_with_writers(
                 }
             }
             if !query.is_empty() {
-                let rows: Vec<_> = core::gather(ctx, &common.filters(ctx, None)?)?
+                let filters = common.filters(ctx, None)?;
+                let mut rows: Vec<_> = core::gather(ctx, &filters)?
                     .into_iter()
                     .filter(|row| core::launch_keep(row, surface, launcher))
-                    .filter(|row| {
-                        *include_self
-                            || !["id", "parent", "provider_id"]
-                                .iter()
-                                .any(|key| ctx.self_ids.contains(s(row, key)))
-                    })
                     .collect();
+                if !include_self {
+                    core::exclude_self(ctx, &mut rows);
+                }
                 // Refuse a bad --scope before announcing the scan.
                 let roles = search::roles(scope)?;
+                let mut progress = String::new();
+                if filters.since.is_none() && filters.until.is_none() {
+                    progress.push_str(&find_window_note(rows.len()));
+                }
+                progress.push_str(&format!(
+                    "Searching {} sessions for {} queries\n",
+                    rows.len(),
+                    query.len()
+                ));
                 let _ = stderr.write_all(
-                    output_text(
-                        &format!(
-                            "Searching {} sessions for {} queries\n",
-                            rows.len(),
-                            query.len()
-                        ),
-                        cfg!(windows),
-                        common.format.v1(),
-                    )
-                    .as_bytes(),
+                    output_text(&progress, cfg!(windows), common.format.v1()).as_bytes(),
                 );
                 let _ = stderr.flush();
                 let queries: Vec<_> = query.iter().map(|q| vec![q.clone()]).collect();
@@ -951,8 +955,23 @@ fn execute_with_writers(
             let mut result = match searched {
                 Some(result) => result,
                 None => {
-                    let mut rows = core::gather(ctx, &common.filters(ctx, None)?)?;
+                    let filters = common.filters(ctx, None)?;
+                    let mut rows = core::gather(ctx, &filters)?;
                     rows.retain(|r| core::launch_keep(r, surface, launcher));
+                    if filters.since.is_none() && filters.until.is_none() {
+                        if !include_self {
+                            core::exclude_self(ctx, &mut rows);
+                        }
+                        let _ = stderr.write_all(
+                            output_text(
+                                &find_window_note(rows.len()),
+                                cfg!(windows),
+                                common.format.v1(),
+                            )
+                            .as_bytes(),
+                        );
+                        let _ = stderr.flush();
+                    }
                     if common.format.v1() {
                         rows.sort_by_key(|r| contract::identity_key(&contract::identity(ctx, r)));
                     }
@@ -1813,8 +1832,11 @@ mod tests {
         for json_output in [false, true] {
             for queries in [["pelican", "absent-needle"], ["absent-one", "absent-two"]] {
                 let mut expected_out = String::new();
-                let mut expected_err =
-                    output_text("Searching 1 sessions for 2 queries\n", cfg!(windows), false);
+                let mut expected_err = output_text(
+                    "find: searching all 1 sessions with no time window; pass --since (for example --since 7d) to narrow\nSearching 1 sessions for 2 queries\n",
+                    cfg!(windows),
+                    false,
+                );
                 let mut out_boundaries = Vec::new();
                 let mut err_boundaries = vec![expected_err.len()];
                 let mut found = false;
