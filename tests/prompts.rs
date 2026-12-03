@@ -138,6 +138,31 @@ fn assert_previous(home: &Path, harness: &str) {
 }
 
 #[test]
+fn previous_keeps_the_question_that_ends_a_long_agent_turn() {
+    // A short reply answers the question that closes the agent turn; with the default
+    // --max-chars 2000 a prefix clip dropped it (agent-traces/prompts-with-previous-clips-the-agent-turn-to-its-start).
+    let dir = tempfile::tempdir().unwrap();
+    let opening = "Opening summary of the work.";
+    let question = "Should I merge PR 2442 now, or wait for the review?";
+    let turn = format!("{opening} {} {question}", "detail ".repeat(500));
+    jsonl(
+        &dir.path()
+            .join(".claude/projects/fixture/session-claude.jsonl"),
+        vec![
+            json!({"type":"user","cwd":"/fixture","timestamp":TIME,"message":{"content":"start"}}),
+            json!({"type":"assistant","timestamp":TIME,"message":{"content":[{"type":"text","text":turn}]}}),
+            json!({"type":"user","cwd":"/fixture","timestamp":TIME,"message":{"content":"merge it"}}),
+        ],
+    );
+    let rows = run(dir.path(), &["--harness", "claude", "--with-previous"]);
+    let previous = rows[1]["previous"].as_str().unwrap();
+    assert!(previous.ends_with(question), "{previous}");
+    assert!(previous.starts_with(opening), "{previous}");
+    assert!(previous.contains(" […] "), "{previous}");
+    assert_eq!(previous.chars().count(), 2000);
+}
+
+#[test]
 fn previous_assistant_text_in_provider_sessions() {
     for harness in ["claude", "codex"] {
         let dir = fixture(harness);

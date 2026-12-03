@@ -85,7 +85,11 @@ diagnostic. T3 messages are emitted once per thread, without duplicating their
 provider transcript. Legacy T3 messages without provenance appear only in the
 machine audit.
 `--with-previous` adds `previous`, the preceding assistant text with the same
-redaction and clipping as `text`, or `null` when no assistant text is available.
+redaction as `text`, or `null` when no assistant text is available. From 0.4.21 a
+`previous` longer than `--max-chars` keeps its start and its end, joined by ` […] `,
+because the question a short reply answers usually closes the agent turn. A
+`--max-chars` under 8 keeps only the start, as `text` does, and 0 gives an empty
+string.
 
 From 0.2.12, `agent-traces commit REV --repo DIR --json` reports read-only local
 session evidence for a commit, with paired tool results, repository comparison,

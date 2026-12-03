@@ -32,13 +32,34 @@ fn guard_classifier_cwd(cwd: &str) -> bool {
         .ends_with("/.agent-guard/llm-cwd")
 }
 
-fn redact_and_clip(text: &str, max_chars: usize) -> String {
-    let redacted = redact(text);
-    if redacted.chars().count() > max_chars && max_chars > 0 {
-        redacted.chars().take(max_chars - 1).collect::<String>() + "…"
+fn clip(text: &str, max_chars: usize) -> String {
+    if text.chars().count() > max_chars && max_chars > 0 {
+        text.chars().take(max_chars - 1).collect::<String>() + "…"
     } else {
-        redacted.chars().take(max_chars).collect()
+        text.chars().take(max_chars).collect()
     }
+}
+
+fn redact_and_clip(text: &str, max_chars: usize) -> String {
+    clip(&redact(text), max_chars)
+}
+
+const KEEP_END_GAP: &str = " […] ";
+
+/// Clip like `redact_and_clip` but keep the end as well as the start: the question or options a
+/// short reply answers usually close the agent turn. Head gets a third, tail the rest.
+fn redact_and_clip_keeping_end(text: &str, max_chars: usize) -> String {
+    let redacted = redact(text);
+    let chars: Vec<char> = redacted.chars().collect();
+    let gap = KEEP_END_GAP.chars().count();
+    if chars.len() <= max_chars || max_chars < gap + 3 {
+        return clip(&redacted, max_chars);
+    }
+    let head = (max_chars - gap) / 3;
+    let tail = max_chars - gap - head;
+    chars[..head].iter().collect::<String>()
+        + KEEP_END_GAP
+        + &chars[chars.len() - tail..].iter().collect::<String>()
 }
 
 pub fn collect(
@@ -200,7 +221,7 @@ pub fn collect(
                 prompt["previous"] = json!(
                     previous
                         .as_deref()
-                        .map(|text| redact_and_clip(text, max_chars))
+                        .map(|text| redact_and_clip_keeping_end(text, max_chars))
                 );
             }
             output.push(prompt);
