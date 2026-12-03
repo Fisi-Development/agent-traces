@@ -880,9 +880,10 @@ pub fn run(
     let envelope = crate::contract::envelope(ctx, "find", "ok", Value::Null);
     let complete = s(&envelope, "status") != "partial";
     let coverage: Vec<_> = envelope["coverage"].as_array().unwrap().iter().map(|c| json!({"harness":c["harness"],"store":c["store_id"],"status":c["status"],"reason":c["reason"]})).collect();
+    let diagnostics = diagnostic_summary(&envelope);
     let ran = candidates.iter().any(|c| c["best_claim"] == "ran_commit");
     let doc = json!({"schema":"agent-traces.commit-evidence","version":"1.0","host":host,"observed_at":stamp(ctx.now),
-        "query":{"rev":rev,"repo":repo.path},"commit":repo.commit,"authorship":"not_inferred","complete":complete,"coverage":coverage,"candidates":candidates});
+        "query":{"rev":rev,"repo":repo.path},"commit":repo.commit,"authorship":"not_inferred","complete":complete,"coverage":coverage,"diagnostics":diagnostics,"candidates":candidates});
     let stdout = if json_output {
         doc.to_string() + "\n"
     } else {
@@ -907,6 +908,40 @@ pub fn run(
         },
         ..Default::default()
     })
+}
+
+fn diagnostic_summary(envelope: &Value) -> Vec<Value> {
+    let coverage = envelope["coverage"].as_array().unwrap();
+    let mut counts = BTreeMap::new();
+    for diagnostic in envelope["diagnostics"].as_array().unwrap() {
+        let store = diagnostic["store_id"].as_str();
+        // Shared readers can report a path without naming the owning harness.
+        let harness = diagnostic["harness"].as_str().or_else(|| {
+            let path = Path::new(store?);
+            coverage
+                .iter()
+                .filter_map(|item| Some((Path::new(item["store_id"].as_str()?), item)))
+                .filter(|(root, _)| path.starts_with(root))
+                .max_by_key(|(root, _)| root.components().count())
+                .and_then(|(_, item)| item["harness"].as_str())
+        });
+        let code = s(diagnostic, "code");
+        *counts.entry((code, harness, store)).or_insert(0usize) += 1;
+    }
+
+    // Envelope store IDs can be transcript paths. Use report-local IDs and
+    // emit only the allowlisted code, harness, ID, and count.
+    let mut ids = HashMap::new();
+    counts
+        .into_iter()
+        .map(|((code, harness, store), count)| {
+            let store_id = store.map(|path| {
+                let next = ids.len() + 1;
+                format!("store-{}", ids.entry(path).or_insert(next))
+            });
+            json!({"code":code,"harness":harness,"store_id":store_id,"count":count})
+        })
+        .collect()
 }
 
 fn latest(c: &Value) -> &str {

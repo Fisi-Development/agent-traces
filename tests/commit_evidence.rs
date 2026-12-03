@@ -371,6 +371,41 @@ fn adversarial_cases_a_through_j_and_m() {
 }
 
 #[test]
+fn commit_evidence_summarizes_malformed_records_without_transcript_details() {
+    let f = Fixture::new();
+    let file = "secret-session-name.jsonl";
+    let sentinel = "SECRET_TRANSCRIPT_BODY_SENTINEL";
+    f.write(
+        "secret-session-name",
+        &[json!({"type":"user","timestamp":TIME,"cwd":f.repo,"message":{"content":sentinel}})],
+    );
+
+    let (healthy, code, _) = f.run(f.sha(), &["--harness", "claude"]);
+    assert_eq!(code, 1);
+    assert_eq!(healthy["complete"], true);
+    assert_eq!(healthy["diagnostics"], json!([]));
+
+    let path = f.home().join(".claude/projects/synthetic").join(file);
+    let mut transcript = fs::read_to_string(&path).unwrap();
+    for escape in [r"\u12", r"\uD800"] {
+        transcript.push_str(&format!(r#"{{"text":"{sentinel} {escape}"}}"#));
+        transcript.push('\n');
+    }
+    fs::write(path, transcript).unwrap();
+
+    let (partial, code, _) = f.run(f.sha(), &["--harness", "claude"]);
+    assert_eq!(code, 3);
+    assert_eq!(partial["complete"], false);
+    assert_eq!(
+        partial["diagnostics"],
+        json!([{"code":"malformed_record","harness":"claude","store_id":"store-1","count":2}])
+    );
+    let serialized = partial.to_string();
+    assert!(!serialized.contains(file));
+    assert!(!serialized.contains(sentinel));
+}
+
+#[test]
 fn structured_record_requires_one_non_error_result_and_a_paired_call() {
     let f = Fixture::new();
     let banner = format!("[main {}] synthetic", f.sha());
