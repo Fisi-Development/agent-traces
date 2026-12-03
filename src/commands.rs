@@ -1536,7 +1536,15 @@ mod tests {
     fn show_json_help_names_every_key_show_emits() {
         let named = |key: &str| SHOW_JSON_HELP.contains(&format!("`{key}`"));
         let mut keys = BTreeSet::new();
-        for role in ["prompt", "assistant", "tool", "result", "notice", "system", "command"] {
+        for role in [
+            "prompt",
+            "assistant",
+            "tool",
+            "result",
+            "notice",
+            "system",
+            "command",
+        ] {
             let mut event = Event::new(role, "t", None);
             event.ts = Some(Utc::now());
             event.name = Some("Bash".into());
@@ -1546,7 +1554,13 @@ mod tests {
             event.phase = Some("final".into());
             event.error = true;
             for full in [false, true] {
-                keys.extend(show_event_json(&event, full).as_object().unwrap().keys().cloned());
+                keys.extend(
+                    show_event_json(&event, full)
+                        .as_object()
+                        .unwrap()
+                        .keys()
+                        .cloned(),
+                );
             }
         }
         let ctx = Context::from_env();
@@ -1566,7 +1580,10 @@ mod tests {
             }
         }
         let missing: Vec<_> = keys.iter().filter(|k| !named(k)).collect();
-        assert!(missing.is_empty(), "show --json emits keys its help does not name: {missing:?}");
+        assert!(
+            missing.is_empty(),
+            "show --json emits keys its help does not name: {missing:?}"
+        );
         assert!(keys.contains("call_id") && keys.contains("output") && keys.contains("phase"));
     }
     #[test]
