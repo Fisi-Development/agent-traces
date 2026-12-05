@@ -336,6 +336,25 @@ pub fn threads(ctx: &Context, opts: &ThreadsArgs) -> Result<Value> {
     Ok(json!({"threads":rows}))
 }
 
+/// Keys kept on a payload too large to print, so a reader counting item types
+/// or titles does not mistake truncation for absence.
+const IDENTIFYING_KEYS: [&str; 7] = [
+    "type", "itemType", "title", "id", "runId", "ordinal", "status",
+];
+
+fn truncated_payload(payload: &Value, bytes: usize) -> Value {
+    let mut out = json!({"truncated":true,"bytes":bytes});
+    for key in IDENTIFYING_KEYS {
+        let kept = match payload.get(key) {
+            Some(Value::String(text)) => json!(text.chars().take(300).collect::<String>()),
+            Some(value @ (Value::Number(_) | Value::Bool(_))) => value.clone(),
+            _ => continue,
+        };
+        out[key] = kept;
+    }
+    out
+}
+
 fn redact_payload(value: &mut Value) {
     match value {
         Value::String(text) => *text = redact(text),
@@ -453,7 +472,7 @@ pub fn events(ctx: &Context, opts: &EventsArgs) -> Result<Value> {
             redact_payload(&mut payload);
             let text = payload.to_string();
             row["payload"] = if opts.fields.is_empty() && text.chars().count() > 2000 {
-                json!({"truncated":true,"bytes":text.len()})
+                truncated_payload(&payload, text.len())
             } else {
                 payload
             };

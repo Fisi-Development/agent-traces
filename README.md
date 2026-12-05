@@ -136,10 +136,13 @@ matching events regardless of the limit. For example,
 T3 indexes events by sequence and by thread, so `--thread` and `--after-seq` are
 fast; a type, actor or time filter without them reads the whole events table,
 which on a multi-gigabyte store takes seconds to minutes.
-Payloads are omitted unless `--payload` is set, then redacted and capped at
-2000 characters. Select event, thread, or payload paths with `--fields`, such as
+Payloads are omitted unless `--payload` is set, then redacted. A redacted
+payload over 2000 characters prints as a summary instead: `"truncated":true`,
+its `bytes`, and only its top-level `type`, `itemType`, `title`, `id`, `runId`,
+`ordinal` and `status` when present, each string cut to 300 characters. Read
+other keys through `--fields`. Select event, thread, or payload paths with `--fields`, such as
 `--fields sequence,thread.title,payload.text`: payload paths read the full
-redacted payload without `--payload`, and the cap does not apply to field output.
+redacted payload without `--payload`, and the summary does not apply to field output.
 Both commands use a read-only snapshot. Omit `--json` for pretty JSON, except
 that `--fields --json` prints one object per row.
 

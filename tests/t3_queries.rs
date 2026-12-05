@@ -93,7 +93,7 @@ impl Fixture {
             let payload = if seq == 1 {
                 json!({"nested":[{"secret":format!("sk-{}","a".repeat(30))}],"text":"private payload marker"})
             } else if seq == 2 {
-                json!({"large":"界".repeat(2100)})
+                json!({"large":"界".repeat(2100),"type":"notice","itemType":"notice","title":"Stop hook asked Claude to continue","id":"item-2","runId":"run-2","ordinal":7,"status":"completed","detail":"dropped scalar"})
             } else {
                 json!({"text":"private payload marker"})
             };
@@ -346,9 +346,15 @@ fn payload_is_opt_in_redacted_and_bounded() {
         v["events"][0]["payload"]["nested"][0]["secret"],
         "<redacted>"
     );
+    // A truncated payload keeps the scalars that identify the item, so a reader
+    // counting titles or types does not mistake truncation for absence.
+    let bytes = v["events"][1]["payload"]["bytes"].as_u64().unwrap();
+    assert!(bytes > 6300, "bytes {bytes}");
     assert_eq!(
         v["events"][1]["payload"],
-        json!({"truncated":true,"bytes":json!({"large":"界".repeat(2100)}).to_string().len()})
+        json!({"truncated":true,"bytes":bytes,"type":"notice","itemType":"notice",
+            "title":"Stop hook asked Claude to continue","id":"item-2","runId":"run-2",
+            "ordinal":7,"status":"completed"})
     );
     assert!(!v.to_string().contains("metadata"));
 }
