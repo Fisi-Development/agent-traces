@@ -306,6 +306,50 @@ fn t3_follows_provider_and_missing_provider_is_explicit() {
     );
     assert!(ambiguous.stdout.is_empty());
 }
+
+#[test]
+fn batched_usage_matches_per_id_output() {
+    let home = fixture();
+    t3(home.path());
+    for id in ["prefix-fixture", "linked-fixture"] {
+        write(
+            &claude_path(home.path(), id),
+            vec![
+                json!({"type":"user","cwd":"/fixture","timestamp":"2026-11-03T12:00:00Z","message":{"content":"hello"}}),
+                json!({"type":"assistant","timestamp":"2026-11-03T12:00:10Z","message":{"id":id,"model":"fixture-model","usage":{"input_tokens":10,"output_tokens":5}}}),
+            ],
+        );
+    }
+    let con = Connection::open(home.path().join(".t3/userdata/state.sqlite")).unwrap();
+    con.execute(
+        "UPDATE provider_session_runtime SET provider_name='claudeAgent',
+         provider_instance_id='claude', resume_cursor_json=? WHERE thread_id='thread-usage'",
+        [r#"{"resume":"linked-fixture"}"#],
+    )
+    .unwrap();
+
+    let ids = [CLAUDE, CODEX, "thread-missing", "prefix", "thread-usage"];
+    for args in [&["usage", "--json"][..], &["usage", "--json", "--calls"]] {
+        let mut expected = Vec::new();
+        for id in ids {
+            let out = run(home.path(), &[args, &[id]].concat());
+            let count = if args.contains(&"--calls") {
+                match id {
+                    CLAUDE | CODEX => 2,
+                    "thread-missing" => 0,
+                    _ => 1,
+                }
+            } else {
+                1
+            };
+            assert_eq!(rows(out.clone()).len(), count, "{id}");
+            expected.extend(out.stdout);
+        }
+        let batch = run(home.path(), &[args, &ids].concat());
+        assert!(batch.status.success(), "{:?}", batch.stderr);
+        assert_eq!(batch.stdout, expected);
+    }
+}
 #[test]
 fn missing_provider_file_returns_the_thread_with_a_note() {
     let home = fixture();

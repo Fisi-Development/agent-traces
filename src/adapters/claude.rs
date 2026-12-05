@@ -175,6 +175,13 @@ fn sub_files(ctx: &Context, home: &Path) -> Vec<PathBuf> {
         .flat_map(|p| agents(ctx, &p.join("subagents")))
         .collect()
 }
+fn resolve_files(ctx: &Context, home: &Path) -> Vec<(PathBuf, bool)> {
+    top_files(ctx, home)
+        .into_iter()
+        .map(|path| (path, false))
+        .chain(sub_files(ctx, home).into_iter().map(|path| (path, true)))
+        .collect()
+}
 fn load_cache(ctx: &Context) -> Value {
     fs::read(ctx.cache_dir.join("claude-meta-rust-v3.json"))
         .ok()
@@ -484,13 +491,10 @@ impl StoreAdapter for Claude {
         let mut cache: Option<Value> = None;
         let mut rows = vec![];
         for home in self.homes(ctx) {
-            for (sub, files) in [
-                (false, top_files(ctx, &home)),
-                (true, sub_files(ctx, &home)),
-            ] {
-                for p in files {
+            let mut resolve = |files: &[(PathBuf, bool)]| {
+                for (p, sub) in files {
                     let stem = p.file_stem().unwrap_or_default().to_string_lossy();
-                    let id = if sub {
+                    let id = if *sub {
                         stem.strip_prefix("agent-").unwrap_or_default()
                     } else {
                         &stem
@@ -498,15 +502,25 @@ impl StoreAdapter for Claude {
                     if id.starts_with(ident)
                         && let Some(r) = meta(
                             ctx,
-                            &p,
+                            p,
                             &home,
-                            sub,
+                            *sub,
                             cache.get_or_insert_with(|| load_cache(ctx)),
                         )
                     {
                         rows.push(r);
                     }
                 }
+            };
+            if ctx.memo_stores.get() {
+                let mut listings = ctx.claude_files.borrow_mut();
+                resolve(
+                    listings
+                        .entry(home.clone())
+                        .or_insert_with(|| resolve_files(ctx, &home)),
+                );
+            } else {
+                resolve(&resolve_files(ctx, &home));
             }
         }
         if let Some(cache) = cache {
@@ -811,6 +825,38 @@ pub(crate) fn record_events(r: &Value) -> Vec<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_file_memo_is_opt_in_and_context_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut live = Context::from_env();
+        live.home = dir.path().into();
+        live.cache_dir = dir.path().join("cache");
+        let project = live.home.join(".claude/projects/fixture");
+        let subagents = project.join("session-first/subagents");
+        fs::create_dir_all(&subagents).unwrap();
+        let transcript = r#"{"type":"user","cwd":"/fixture","timestamp":"2026-01-01T00:00:00Z","message":{"content":"hello"}}"#;
+        fs::write(project.join("session-first.jsonl"), transcript).unwrap();
+
+        let mut memoized = Context::from_env();
+        memoized.home = live.home.clone();
+        memoized.cache_dir = live.cache_dir.clone();
+        memoized.memo_stores.set(true);
+        for ctx in [&live, &memoized] {
+            assert_eq!(Claude.resolve(ctx, "session-first").unwrap().len(), 1);
+        }
+        fs::write(subagents.join("agent-session-new.jsonl"), transcript).unwrap();
+        assert!(Claude.resolve(&memoized, "session-new").unwrap().is_empty());
+        assert_eq!(Claude.resolve(&live, "session-new").unwrap().len(), 1);
+
+        let mut fresh = Context::from_env();
+        fresh.home = live.home.clone();
+        fresh.cache_dir = live.cache_dir.clone();
+        fresh.memo_stores.set(true);
+        let rows = Claude.resolve(&fresh, "session-new").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["kind"], "subagent");
+    }
     #[test]
     fn classifies_user_intent() {
         assert_eq!(

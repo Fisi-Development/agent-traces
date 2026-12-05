@@ -1138,8 +1138,7 @@ fn execute_with_writers(
                 .map(|s| parse_since(s, ctx.now))
                 .transpose()?;
             let sessions = if ids.is_empty() {
-                // One pass over every store, then one transcript read per session:
-                // resolving ids one at a time walks every store per id.
+                // One pass over every store, then one transcript read per session.
                 let filters = Filters {
                     harness: harness.clone(),
                     cwd: None,
@@ -1163,6 +1162,8 @@ fn execute_with_writers(
                     .map(|row| agent_traces::usage::extract(ctx, row, row["t3_thread"].clone()))
                     .collect::<Vec<_>>()
             } else {
+                // Load the T3 v2 and Claude store listings once per process.
+                ctx.memo_stores.set(true);
                 ids.iter()
                     .map(|id| agent_traces::usage::session(ctx, id))
                     .collect::<Result<Vec<_>>>()?

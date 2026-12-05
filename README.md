@@ -254,6 +254,7 @@ repeated calls across the requested ids are counted only in the first session,
 including when a T3 thread and its provider id name the same transcript.
 `--keep-duplicates` (from 0.2.39) skips that cross-id step and leaves `duplicates_dropped`
 at 0, for callers that batch ids and drop repeated `(harness, dedupe_key)` pairs themselves.
+Pass all ids in one `usage` call to pay the store-loading cost once for T3 v2 and Claude.
 
 From 0.4.10 `usage` takes no ids: with `--since` it lists every session active in
 the window through the same one-pass store walk `ls` uses (subagent sessions

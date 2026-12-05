@@ -17,6 +17,19 @@ enum MessageScope {
 }
 
 pub struct T3;
+
+pub(crate) struct ResolveMemo {
+    native_threads: Vec<(String, String)>,
+    rows: Vec<Session>,
+}
+
+fn matches_v2(row: &Session, id: &str, native_matches: &HashSet<&str>) -> bool {
+    s(row, "id").starts_with(id)
+        || crate::core::bare_thread_id(s(row, "id")).starts_with(id)
+        || native_matches.contains(s(row, "id"))
+        || s(row, "provider_id").starts_with(id)
+}
+
 impl T3 {
     pub(crate) fn prompt_links(ctx: &Context) -> Result<Vec<Value>> {
         let Some(con) = Self::open_v2(ctx)? else {
@@ -453,7 +466,43 @@ impl StoreAdapter for T3 {
         Ok(rows)
     }
     fn resolve(&self, ctx: &Context, id: &str) -> Result<Vec<Session>> {
-        if let Some(con) = Self::open_v2(ctx)? {
+        if ctx.memo_stores.get() {
+            let mut memo = ctx.t3_resolve.borrow_mut();
+            if memo.is_none()
+                && let Some(con) = Self::open_v2(ctx)?
+            {
+                // SQLite's substr treats native ids as text. Keep that coercion
+                // when loading the pairs for in-memory prefix matching.
+                let native_threads = db::query(
+                    &con,
+                    "select thread_id, cast(json_extract(payload_json,'$.nativeThreadRef.nativeId') as text) as native from orchestration_v2_projection_provider_threads",
+                    &[],
+                )?
+                .into_iter()
+                .filter_map(|row| {
+                    Some((s(&row, "thread_id").to_owned(), row["native"].as_str()?.to_owned()))
+                })
+                .collect();
+                *memo = Some(ResolveMemo {
+                    native_threads,
+                    rows: self.merged(ctx, &con)?,
+                });
+            }
+            if let Some(memo) = memo.as_ref() {
+                let ids = memo
+                    .native_threads
+                    .iter()
+                    .filter(|(_, native)| native.starts_with(id))
+                    .map(|(thread, _)| thread.as_str())
+                    .collect();
+                return Ok(memo
+                    .rows
+                    .iter()
+                    .filter(|row| matches_v2(row, id, &ids))
+                    .cloned()
+                    .collect());
+            }
+        } else if let Some(con) = Self::open_v2(ctx)? {
             let matches = db::query(
                 &con,
                 "select distinct thread_id from orchestration_v2_projection_provider_threads where substr(json_extract(payload_json,'$.nativeThreadRef.nativeId'),1,length(?))=?",
@@ -461,12 +510,7 @@ impl StoreAdapter for T3 {
             )?;
             let ids: HashSet<_> = matches.iter().map(|r| s(r, "thread_id")).collect();
             let mut rows = self.merged(ctx, &con)?;
-            rows.retain(|r| {
-                s(r, "id").starts_with(id)
-                    || crate::core::bare_thread_id(s(r, "id")).starts_with(id)
-                    || ids.contains(s(r, "id"))
-                    || s(r, "provider_id").starts_with(id)
-            });
+            rows.retain(|r| matches_v2(r, id, &ids));
             return Ok(rows);
         }
         let mut rows = self.query_v1(
@@ -746,6 +790,48 @@ INSERT INTO projection_projects VALUES('project','/old','Old');
 INSERT INTO projection_threads VALUES('legacy','V1 title',NULL,NULL,'2026-01-01','2026-01-05',NULL,'{}',NULL,NULL,'project');
 INSERT INTO projection_threads VALUES('shadow','V1 shadow',NULL,NULL,'2026-01-01','2026-01-05',NULL,'{}',NULL,NULL,'project');").unwrap();
             con
+        }
+    }
+
+    #[test]
+    fn resolve_store_memo_is_opt_in_and_context_local() {
+        let f = Fixture::new();
+        let mut live = Context::from_env();
+        live.home = f.ctx.home.clone();
+        f.thread("first-thread");
+        f.provider("old", "first-thread", "remote-old", "codex", "2026-01-02");
+        f.provider(
+            "current",
+            "first-thread",
+            "remote-current",
+            "codex",
+            "2026-01-03",
+        );
+        f.ctx.memo_stores.set(true);
+        for ctx in [&live, &f.ctx] {
+            let rows = T3.resolve(ctx, "remote-ol").unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["provider_id"], "remote-current");
+            assert!(T3.resolve(ctx, "Remote-ol").unwrap().is_empty());
+        }
+
+        f.thread("second-thread");
+        f.provider(
+            "added",
+            "first-thread",
+            "remote-added",
+            "codex",
+            "2026-01-01",
+        );
+        for id in ["second-thread", "remote-added"] {
+            assert!(T3.resolve(&f.ctx, id).unwrap().is_empty(), "{id}");
+            assert_eq!(T3.resolve(&live, id).unwrap().len(), 1, "{id}");
+        }
+        let mut fresh = Context::from_env();
+        fresh.home = f.ctx.home.clone();
+        fresh.memo_stores.set(true);
+        for id in ["second-thread", "remote-added"] {
+            assert_eq!(T3.resolve(&fresh, id).unwrap().len(), 1, "{id}");
         }
     }
 

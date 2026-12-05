@@ -1,4 +1,7 @@
-use crate::model::{Coverage, Diagnostic};
+use crate::{
+    adapters::t3::ResolveMemo,
+    model::{Coverage, Diagnostic},
+};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::{
@@ -18,6 +21,10 @@ pub struct Context {
     malformed_records: RefCell<HashSet<(PathBuf, u64)>>,
     pub coverage: RefCell<Vec<Coverage>>,
     pub skipped: Cell<usize>,
+    /// Reuse store listings across the id resolutions in a single usage call.
+    pub memo_stores: Cell<bool>,
+    pub(crate) t3_resolve: RefCell<Option<ResolveMemo>>,
+    pub(crate) claude_files: RefCell<HashMap<PathBuf, Vec<(PathBuf, bool)>>>,
     /// How the last prefilter used the find index, for the `searched:` footer.
     pub index_summary: RefCell<Option<String>>,
     /// The find index and the transcripts it answered in the last prefilter,
@@ -67,6 +74,9 @@ impl Context {
             malformed_records: RefCell::new(HashSet::new()),
             coverage: RefCell::new(vec![]),
             skipped: Cell::new(0),
+            memo_stores: Cell::new(false),
+            t3_resolve: RefCell::new(None),
+            claude_files: RefCell::new(HashMap::new()),
             index_summary: RefCell::new(None),
             index_docs: RefCell::new(None),
             known_sessions: RefCell::new(vec![]),
