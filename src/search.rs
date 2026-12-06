@@ -511,6 +511,67 @@ struct Doc {
     length: usize,
     first: bool,
 }
+/// One session's scored events and its share of the corpus statistics.
+struct Scanned {
+    docs: Vec<Doc>,
+    covered: HashSet<String>,
+    n_docs: usize,
+    total_len: usize,
+    df: Vec<usize>,
+}
+impl Scanned {
+    fn listed(&self, lows: &[String]) -> bool {
+        !self.docs.is_empty() && self.covered.len() == lows.len()
+    }
+}
+fn scan(
+    events: impl Iterator<Item = Event>,
+    lows: &[String],
+    scope: &[&str],
+    first: &str,
+) -> Scanned {
+    let mut out = Scanned {
+        docs: Vec::new(),
+        covered: HashSet::new(),
+        n_docs: 0,
+        total_len: 0,
+        df: vec![0; lows.len()],
+    };
+    for event in events {
+        if !scope.contains(&event.role.as_str()) {
+            continue;
+        }
+        let low = event_text(&event).to_lowercase();
+        let length = low.matches(' ').count() + 1;
+        let is_first = !first.is_empty()
+            && matches!(event.role.as_str(), "prompt" | "command")
+            && one_line(&low, 80) == first;
+        out.n_docs += 1;
+        out.total_len += length;
+        let tf: Vec<f64> = lows.iter().map(|t| term_frequency(&low, t)).collect();
+        if !tf.iter().any(|n| *n > 0.0) {
+            continue;
+        }
+        // Python increments a dict entry once for each duplicate query term.
+        for (i, t) in lows.iter().enumerate() {
+            if tf[i] > 0.0 {
+                out.covered.insert(t.clone());
+                for (j, u) in lows.iter().enumerate() {
+                    if u == t {
+                        out.df[j] += 1;
+                    }
+                }
+            }
+        }
+        out.docs.push(Doc {
+            event,
+            tf,
+            length,
+            first: is_first,
+        });
+    }
+    out
+}
 fn bm25(tf: &[f64], length: usize, idf: &[f64], avgdl: f64) -> f64 {
     tf.iter()
         .zip(idf)
@@ -752,6 +813,7 @@ pub fn search_candidates(
     let mut sessions = Vec::new();
     ctx.skipped.set(0);
     for row in candidates {
+        let skipped_before = ctx.skipped.get();
         let ad = crate::core::adapter(s(&row, "harness"))?;
         let first = one_line(s(&row, "first_prompt"), 80).to_lowercase();
         // A transcript the index answered in this query is scored from its stored
@@ -776,43 +838,42 @@ pub fn search_candidates(
                 }
             },
         };
-        let mut docs = Vec::new();
-        let mut covered = HashSet::new();
-        for event in events {
-            if !scope.contains(&event.role.as_str()) {
-                continue;
+        // Corpus statistics are kept per session and counted only for a session that
+        // covers every term. A candidate the prefilter kept without every term is not
+        // listed, so it must not move idf or avgdl either: otherwise how wide a
+        // superset prefilter is would change the scores of the sessions it lists.
+        let mut scanned = scan(events, &lows, scope, &first);
+        // The raw line filter skips lines without decoding them, and which lines it
+        // skips depends on their spelling (a `\u` escape sends a line on to decode).
+        // A listed session that had skipped lines is scanned again from every record,
+        // as the index stores it, and hits and statistics all come from that one
+        // stream: the adapter's record handling (Claude's uuid dedup, for one) may
+        // choose differently once no line is skipped.
+        if scanned.listed(&lows) && ctx.skipped.get() > skipped_before {
+            let seen = ctx.diagnostics.borrow().len();
+            if let Ok(all) = ad.events(ctx, &row, None) {
+                scanned = scan(all, &lows, scope, &first);
             }
-            let low = event_text(&event).to_lowercase();
-            let length = low.matches(' ').count() + 1;
-            let is_first = !first.is_empty()
-                && matches!(event.role.as_str(), "prompt" | "command")
-                && one_line(&low, 80) == first;
-            n_docs += 1;
-            total_len += length;
-            let tf: Vec<f64> = lows.iter().map(|t| term_frequency(&low, t)).collect();
-            if !tf.iter().any(|n| *n > 0.0) {
-                continue;
-            }
-            // Python increments a dict entry once for each duplicate query term.
-            for (i, t) in lows.iter().enumerate() {
-                if tf[i] > 0.0 {
-                    covered.insert(t.clone());
-                    for (j, u) in lows.iter().enumerate() {
-                        if u == t {
-                            df[j] += 1;
-                        }
-                    }
+            // The first read already reported its errors; keep only new ones.
+            let mut diagnostics = ctx.diagnostics.borrow_mut();
+            let fresh = diagnostics.split_off(seen);
+            for d in fresh {
+                let repeat = diagnostics.iter().any(|e| {
+                    (&e.code, &e.harness, &e.store_id, &e.message)
+                        == (&d.code, &d.harness, &d.store_id, &d.message)
+                });
+                if !repeat {
+                    diagnostics.push(d);
                 }
             }
-            docs.push(Doc {
-                event,
-                tf,
-                length,
-                first: is_first,
-            });
         }
-        if !docs.is_empty() && covered.len() == lows.len() {
-            sessions.push((row, docs));
+        if scanned.listed(&lows) {
+            n_docs += scanned.n_docs;
+            total_len += scanned.total_len;
+            for (total, n) in df.iter_mut().zip(scanned.df) {
+                *total += n;
+            }
+            sessions.push((row, scanned.docs));
         }
     }
     let avgdl = if n_docs > 0 {
@@ -820,7 +881,6 @@ pub fn search_candidates(
     } else {
         1.0
     };
-    n_docs += ctx.skipped.get();
     let idf: Vec<f64> = df
         .iter()
         .map(|df| (1.0 + (n_docs as f64 - *df as f64 + 0.5) / (*df as f64 + 0.5)).ln())
@@ -1153,6 +1213,179 @@ mod tests {
         assert!((bm25(&[1.0], 10, &[idf], 10.0) - idf).abs() < 1e-12);
         assert!(bm25(&[2.0], 10, &[idf], 10.0) > idf);
         assert!(bm25(&[1.0], 20, &[idf], 10.0) < idf);
+    }
+    /// A candidate the prefilter kept but that lacks a term is not listed, and it
+    /// must not move the listed sessions' scores either: a wider superset prefilter
+    /// changes which such sessions reach the scorer, never the corpus statistics.
+    #[test]
+    fn non_matching_candidates_leave_scores_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ctx = Context::from_env();
+        ctx.home = temp.path().to_path_buf();
+        ctx.cache_dir = temp.path().join("cache");
+        let dir = temp.path().join(".claude/projects/test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let session = |id: &str, prompts: &[&str]| {
+            let path = dir.join(format!("{id}.jsonl"));
+            let body: String = prompts
+                .iter()
+                .map(|p| {
+                    serde_json::json!({"type": "user", "message": {"content": p}}).to_string()
+                        + "\n"
+                })
+                .collect();
+            std::fs::write(&path, body).unwrap();
+            serde_json::json!({"harness": "claude", "id": id, "path": path})
+        };
+        let matching = session(
+            "matching",
+            &["alpha beta together", "an unrelated note", "alpha again"],
+        );
+        // Holds only one term, in several long messages, plus lines with neither.
+        let partial = session(
+            "partial",
+            &[
+                "alpha alone in a much longer message than the others here",
+                "alpha alone once more, still without the second word",
+                "filler",
+                "more filler",
+            ],
+        );
+        let options = SearchOptions {
+            terms: vec!["alpha".into(), "beta".into()],
+            ..SearchOptions::default()
+        };
+        let score = |rows: Vec<Session>| {
+            let found = search_candidates(&ctx, rows, &options).unwrap();
+            assert_eq!(
+                found
+                    .rows
+                    .iter()
+                    .map(|m| s(&m.row, "id"))
+                    .collect::<Vec<_>>(),
+                ["matching"]
+            );
+            found.rows[0].score
+        };
+        let alone = score(vec![matching.clone()]);
+        let with_partial = score(vec![partial, matching]);
+        assert_eq!(alone, with_partial);
+    }
+    /// The raw line filter decodes a line holding a `\u` escape and skips the same
+    /// line written plainly. Neither spelling, nor whether the index served the
+    /// transcript, may change a listed session's score.
+    #[test]
+    fn line_spelling_and_index_leave_scores_unchanged() {
+        let options = SearchOptions {
+            terms: vec!["café".into()],
+            ..SearchOptions::default()
+        };
+        let score = |unrelated: &str, indexed: bool| {
+            let temp = tempfile::tempdir().unwrap();
+            let mut ctx = Context::from_env();
+            ctx.home = temp.path().to_path_buf();
+            ctx.cache_dir = temp.path().join("cache");
+            let path = temp.path().join(".claude/projects/test/s.jsonl");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let line = |text: &str| {
+                format!("{{\"type\":\"user\",\"message\":{{\"content\":\"{text}\"}}}}\n")
+            };
+            let body = [
+                line("meet at the café"),
+                line(unrelated),
+                line("one more prompt with several words in it"),
+            ]
+            .concat();
+            std::fs::write(&path, body).unwrap();
+            let rows = vec![serde_json::json!({"harness": "claude", "id": "s", "path": path})];
+            let found = if indexed {
+                search(&ctx, rows, &options).unwrap()
+            } else {
+                search_candidates(&ctx, rows, &options).unwrap()
+            };
+            if indexed {
+                assert!(ctx.index_docs.borrow().is_some());
+            }
+            assert_eq!(found.rows.len(), 1);
+            found.rows[0].score
+        };
+        let plain = score("a crème brûlée and a long tail of words", false);
+        let escaped = score(
+            "a cr\\u00e8me br\\u00fbl\\u00e9e and a long tail of words",
+            false,
+        );
+        let indexed = score("a crème brûlée and a long tail of words", true);
+        assert_eq!(plain, escaped);
+        assert_eq!(plain, indexed);
+    }
+    /// Claude keeps the first record of a uuid. A record the line filter skipped can
+    /// hold the uuid of a later matching prompt, so the filtered read keeps that
+    /// prompt and the full read drops it. Hits and corpus statistics must come from
+    /// the same read: the session scores as the same transcript without the twin.
+    /// (The index keeps the first record that has events instead, an accepted
+    /// difference noted at `index.rs` `events`.)
+    #[test]
+    fn a_skipped_record_sharing_a_uuid_scores_from_one_read() {
+        let found = |lines: &[&str]| {
+            let temp = tempfile::tempdir().unwrap();
+            let mut ctx = Context::from_env();
+            ctx.home = temp.path().to_path_buf();
+            ctx.cache_dir = temp.path().join("cache");
+            let path = temp.path().join(".claude/projects/test/s.jsonl");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+            let rows = vec![serde_json::json!({"harness": "claude", "id": "s", "path": path})];
+            let options = SearchOptions {
+                terms: vec!["alpha".into(), "beta".into()],
+                ..SearchOptions::default()
+            };
+            let result = search_candidates(&ctx, rows, &options).unwrap();
+            assert_eq!(result.rows.len(), 1);
+            let m = &result.rows[0];
+            (
+                m.score,
+                m.hits.iter().map(|e| e.text.clone()).collect::<Vec<_>>(),
+            )
+        };
+        let first = r#"{"type":"user","uuid":"u0","message":{"content":"alpha beta first"}}"#;
+        let progress = r#"{"type":"progress","uuid":"u1","data":"working"}"#;
+        let twin = r#"{"type":"user","uuid":"u1","message":{"content":"alpha beta twin"}}"#;
+        let other = r#"{"type":"user","uuid":"u2","message":{"content":"something else"}}"#;
+        let with_twin = found(&[first, progress, twin, other]);
+        assert_eq!(with_twin, found(&[first, progress, other]));
+        assert_eq!(with_twin.1, ["alpha beta first"]);
+        assert!(with_twin.0 > 0.0, "{with_twin:?}");
+    }
+    /// The unfiltered second read of a listed raw transcript reports no read error the
+    /// first read already reported.
+    #[test]
+    fn a_second_read_repeats_no_store_warning() {
+        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+        let temp = tempfile::tempdir().unwrap();
+        let mut ctx = Context::from_env();
+        ctx.home = temp.path().to_path_buf();
+        ctx.cache_dir = temp.path().join("cache");
+        let path = temp.path().join(".claude/projects/test/s.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let body = "{\"type\":\"user\",\"message\":{\"content\":\"alpha here\"}}\n\
+                    {\"type\":\"user\",\"message\":{\"content\":\"unrelated\"}}\n";
+        let mut bytes = compress_to_vec(body.as_bytes(), CompressionLevel::Fastest);
+        bytes.extend_from_slice(b"not a zstd frame");
+        std::fs::write(temp.path().join(".claude/projects/test/s.jsonl.zst"), bytes).unwrap();
+        let rows = vec![serde_json::json!({"harness": "claude", "id": "s", "path": path})];
+        let options = SearchOptions {
+            terms: vec!["alpha".into()],
+            ..SearchOptions::default()
+        };
+        let result = search_candidates(&ctx, rows, &options).unwrap();
+        assert_eq!(result.rows.len(), 1);
+        let unreadable = ctx
+            .diagnostics
+            .borrow()
+            .iter()
+            .filter(|d| d.code == "store_unreadable")
+            .count();
+        assert_eq!(unreadable, 1, "{:?}", ctx.diagnostics.borrow());
     }
     #[test]
     fn hyphenated_terms_weigh_embedded_mentions_down() {
