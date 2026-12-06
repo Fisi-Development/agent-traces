@@ -440,7 +440,7 @@ impl Index {
             tx.execute("DELETE FROM docs WHERE path = ?1", [key])?;
         }
         {
-            let mut ord: i64 = tx.query_row(
+            let first: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(ord) + 1, 0) FROM docs WHERE path = ?1",
                 [key],
                 |r| r.get(0),
@@ -450,10 +450,9 @@ impl Index {
             let mut insert_doc = tx.prepare_cached(
                 "INSERT INTO docs(id, path, ord, event, rec, uuid) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
-            for (role, body, event, rec, uuid) in &rows {
+            for (ord, (role, body, event, rec, uuid)) in (first..).zip(&rows) {
                 insert.execute(params![body, key, role])?;
                 insert_doc.execute(params![tx.last_insert_rowid(), key, ord, event, rec, uuid])?;
-                ord += 1;
             }
         }
         tx.execute(

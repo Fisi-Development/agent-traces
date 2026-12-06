@@ -8,7 +8,7 @@ use crate::{
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::{collections::HashMap, path::PathBuf};
 pub struct OpenCode;
 impl OpenCode {
     pub(crate) fn path(ctx: &Context) -> PathBuf {
@@ -109,12 +109,20 @@ impl StoreAdapter for OpenCode {
     ) -> Result<Box<dyn Iterator<Item = Event> + 'a>> {
         let path = Self::path(ctx);
         let con = db::open(ctx, "opencode", &path)?;
+        // `select *`: stores from before `session_message.id` have no id column.
         let rows = match db::query(
             &con,
-            "select type,data,time_created from session_message where session_id=? order by seq",
+            "select * from session_message where session_id=? order by seq",
             &[row["id"].clone()],
         ) {
             Ok(v) => v,
+            Err(e) => {
+                db::report(ctx, "opencode", &path, &e);
+                return Err(e);
+            }
+        };
+        let parts = match message_parts(&con, &row["id"]) {
+            Ok(p) => p,
             Err(e) => {
                 db::report(ctx, "opencode", &path, &e);
                 return Err(e);
@@ -146,44 +154,27 @@ impl StoreAdapter for OpenCode {
                     out.push(event);
                 }
                 "assistant" => {
-                    for b in d["content"].as_array().into_iter().flatten() {
-                        match s(b, "type") {
-                            "text" if !s(b, "text").trim().is_empty() => {
-                                let mut e = Event::new("assistant", s(b, "text"), ts);
-                                e.model = opt_s(&d["model"], "id");
-                                out.push(e)
-                            }
-                            "tool" => {
-                                let state = &b["state"];
-                                let mut e = Event::new("tool", "", ts);
-                                e.name = opt_s(b, "name");
-                                e.input = Some(state["input"].clone());
-                                e.id = opt_s(b, "id");
-                                out.push(e);
-                                let mut body = state["content"].clone();
-                                if let Some(arr) = body.as_array() {
-                                    body = json!(
-                                        arr.iter()
-                                            .filter(|v| v.is_object())
-                                            .map(|v| s(v, "text"))
-                                            .collect::<Vec<_>>()
-                                            .join("\n")
-                                    );
-                                }
-                                if truth(&body) || truth(&state["error"]) {
-                                    let body = db::or(&body, &state["error"]);
-                                    let text = body
-                                        .as_str()
-                                        .map(str::to_owned)
-                                        .unwrap_or_else(|| body.to_string());
-                                    let mut e = Event::new("result", text, ts);
-                                    e.tool_use_id = opt_s(b, "id");
-                                    e.error =
-                                        s(state, "status") == "error" || truth(&state["error"]);
-                                    out.push(e);
+                    let model = opt_s(&d["model"], "id");
+                    // OpenCode 2.x keeps an assistant message's parts in `session_part`
+                    // and leaves `data.content` empty; older stores held them inline.
+                    match parts.get(s(&r, "id")) {
+                        Some(list) => {
+                            for (raw, part_ts) in list {
+                                match serde_json::from_str::<Value>(raw) {
+                                    Ok(b) => block_events(&b, part_ts.or(ts), &model, &mut out),
+                                    Err(e) => ctx.diagnostic(
+                                        "malformed_record",
+                                        Some("opencode"),
+                                        Some(&path),
+                                        e.to_string(),
+                                    ),
                                 }
                             }
-                            _ => {}
+                        }
+                        None => {
+                            for b in d["content"].as_array().into_iter().flatten() {
+                                block_events(b, ts, &model, &mut out);
+                            }
                         }
                     }
                 }
@@ -212,8 +203,84 @@ impl StoreAdapter for OpenCode {
         .unwrap_or_default();
         let r = counts.first().cloned().unwrap_or(Value::Null);
         Ok(vec![
-            json!({"harness":"opencode","path":ctx.tilde(&path),"sessions":r["n"],"newest":parse_ts(&r["newest"]),"index":"session_v2 + session_message (not the storage/ json tree, not v1 tables)","notes":""}),
+            json!({"harness":"opencode","path":ctx.tilde(&path),"sessions":r["n"],"newest":parse_ts(&r["newest"]),"index":"session_v2 + session_message + session_part (not the storage/ json tree, not v1 tables)","notes":""}),
         ])
+    }
+}
+
+/// Each message's `session_part` rows in ordinal order, keyed by message id, with the
+/// part's own creation time. Empty when the store predates the table.
+type Parts = HashMap<String, Vec<(String, Option<DateTime<Utc>>)>>;
+fn message_parts(con: &rusqlite::Connection, session: &Value) -> Result<Parts> {
+    let mut parts = Parts::new();
+    if !db::table_exists(con, "session_part")? {
+        return Ok(parts);
+    }
+    for p in db::query(
+        con,
+        "select message_id,data,time_created from session_part where session_id=? order by message_id,ordinal",
+        std::slice::from_ref(session),
+    )? {
+        parts
+            .entry(s(&p, "message_id").to_owned())
+            .or_default()
+            .push((s(&p, "data").to_owned(), parse_ts(&p["time_created"])));
+    }
+    Ok(parts)
+}
+
+/// Events for one assistant content block or part: `text`, and `tool` as a call then
+/// its result or error. Reasoning and other part types carry no event.
+fn block_events(
+    b: &Value,
+    ts: Option<DateTime<Utc>>,
+    model: &Option<String>,
+    out: &mut Vec<Event>,
+) {
+    match s(b, "type") {
+        "text" if !s(b, "text").trim().is_empty() => {
+            let mut e = Event::new("assistant", s(b, "text"), ts);
+            e.model = model.clone();
+            out.push(e)
+        }
+        "tool" => {
+            let state = &b["state"];
+            let mut e = Event::new("tool", "", ts);
+            e.name = opt_s(b, "name");
+            e.input = Some(state["input"].clone());
+            e.id = opt_s(b, "id");
+            out.push(e);
+            let mut body = state["content"].clone();
+            if let Some(arr) = body.as_array() {
+                body = json!(
+                    arr.iter()
+                        .filter(|v| v.is_object())
+                        .map(|v| s(v, "text"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                );
+            }
+            // OpenCode 2.x writes a failed call's error as `{type, message}`.
+            let error = match &state["error"] {
+                Value::Object(o) if o.contains_key("message") => o["message"].clone(),
+                other => other.clone(),
+            };
+            if truth(&body) || truth(&error) {
+                let body = db::or(&body, &error);
+                let text = body
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| body.to_string());
+                // A 2.x part records when the call finished; the result is stamped then,
+                // not when the call started.
+                let done = parse_ts(&b["time"]["completed"]).or(ts);
+                let mut e = Event::new("result", text, done);
+                e.tool_use_id = opt_s(b, "id");
+                e.error = s(state, "status") == "error" || truth(&error);
+                out.push(e);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -261,5 +328,86 @@ INSERT INTO session_v2 VALUES('child','main','/repo','Child',NULL,'agent',170000
         // The result carries its call's id, so `show --full` can pair them.
         assert_eq!(events[0].id.as_deref(), Some("call"));
         assert_eq!(events[1].tool_use_id.as_deref(), Some("call"));
+    }
+
+    /// OpenCode 2.x (seen on 2.4.5) leaves `session_message.data.content` empty and writes
+    /// each assistant part to `session_part`. Until 0.4.24 `show` printed only the prompt.
+    #[test]
+    fn opencode_reads_assistant_parts_from_session_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = Context::from_env();
+        ctx.home = dir.path().into();
+        let data_home = dir.path().join("fixture-xdg");
+        let path = data_home.join("opencode").join("opencode.db");
+        ctx.data_home = Some(data_home);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let con = rusqlite::Connection::open(&path).unwrap();
+        con.execute_batch(
+            "PRAGMA journal_mode=WAL;CREATE TABLE session_v2(id TEXT,parent_id TEXT,directory TEXT,title TEXT,model TEXT,agent TEXT,time_created INTEGER,time_updated INTEGER,time_archived INTEGER);
+CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,seq INTEGER,time_created INTEGER,time_updated INTEGER,data TEXT);
+CREATE TABLE session_part(message_id TEXT,session_id TEXT,ordinal INTEGER,type TEXT,call_id TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);
+INSERT INTO session_v2 VALUES('ses',NULL,'/repo','T',NULL,'build',1700000000000,1700000009000,NULL);
+INSERT INTO session_message VALUES('m1','ses','user',1,1700000000000,1700000000000,'{\"text\":\"run it\"}');
+INSERT INTO session_message VALUES('m2','ses','assistant',2,1700000001000,1700000001000,'{\"model\":{\"id\":\"mdl\"},\"content\":[]}');
+INSERT INTO session_message VALUES('m3','ses','assistant',3,1700000005000,1700000005000,'{\"model\":{\"id\":\"mdl\"},\"content\":[]}');",
+        )
+        .unwrap();
+        let part = |msg: &str, ord: i64, t: i64, data: Value| {
+            con.execute(
+                "INSERT INTO session_part VALUES(?1,'ses',?2,?3,NULL,?4,?4,?5)",
+                rusqlite::params![msg, ord, s(&data, "type"), t, data.to_string()],
+            )
+            .unwrap();
+        };
+        // Inserted out of order: ordinal, then message seq, decide the order.
+        part("m3", 0, 1700000006000, json!({"type":"text","text":"done"}));
+        part(
+            "m2",
+            2,
+            1700000004000,
+            json!({"type":"tool","id":"c2","name":"shell","state":{"status":"error","input":{"command":"y"},"content":[],"error":{"type":"aborted","message":"interrupted"}}}),
+        );
+        part(
+            "m2",
+            1,
+            1700000003000,
+            json!({"type":"tool","id":"c1","name":"shell","state":{"status":"completed","input":{"command":"x"},"content":[{"type":"text","text":"probe=part"}]},"time":{"created":1700000003000i64,"completed":1700000003500i64}}),
+        );
+        part(
+            "m2",
+            0,
+            1700000002000,
+            json!({"type":"reasoning","text":"thinking"}),
+        );
+        let rows = OpenCode.resolve(&ctx, "ses").unwrap();
+        let events = OpenCode
+            .events(&ctx, &rows[0], None)
+            .unwrap()
+            .collect::<Vec<_>>();
+        let kinds = events
+            .iter()
+            .map(|e| (e.role.as_str(), e.text.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            kinds,
+            [
+                ("prompt", "run it"),
+                ("tool", ""),
+                ("result", "probe=part"),
+                ("tool", ""),
+                ("result", "interrupted"),
+                ("assistant", "done"),
+            ]
+        );
+        assert_eq!(events[1].input, Some(json!({"command":"x"})));
+        assert_eq!(events[2].tool_use_id.as_deref(), Some("c1"));
+        assert!(!events[2].error);
+        assert!(events[4].error);
+        assert_eq!(events[5].model.as_deref(), Some("mdl"));
+        // Each part keeps its own time, not its message's; a result is stamped when its
+        // call completed, and falls back to the part's time when the part has none.
+        assert_eq!(events[1].ts, parse_ts(&json!(1700000003000i64)));
+        assert_eq!(events[2].ts, parse_ts(&json!(1700000003500i64)));
+        assert_eq!(events[4].ts, parse_ts(&json!(1700000004000i64)));
     }
 }

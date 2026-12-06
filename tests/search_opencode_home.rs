@@ -35,12 +35,18 @@ fn store(base: &Path, id: &str) {
 }
 
 fn find(home: &Path, xdg: &Path) -> Vec<String> {
+    find_in(home, xdg, "prompts", &[TERM])
+}
+
+fn find_in(home: &Path, xdg: &Path, scope: &str, terms: &[&str]) -> Vec<String> {
     let out = Command::new(env!("CARGO_BIN_EXE_agent-traces"))
+        .arg("find")
+        .args(terms)
         .args([
-            "find",
-            TERM,
             "--harness",
             "opencode",
+            "--in",
+            scope,
             "--json",
             "--hits",
             "0",
@@ -76,6 +82,48 @@ fn an_empty_xdg_data_home_reads_the_home_store() {
     let home = tempfile::tempdir().unwrap();
     store(&home.path().join(".local/share"), "ses-empty-home");
     assert_eq!(find(home.path(), Path::new("")), ["ses-empty-home"]);
+}
+
+/// OpenCode 2.x stores assistant text and tool calls in `session_part`, leaving
+/// `session_message.data.content` empty. A term only a tool printed must still be found.
+#[test]
+fn find_matches_tool_results_and_replies_held_in_session_parts() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join(".local/share/opencode/opencode.db");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let con = Connection::open(&path).unwrap();
+    con.execute_batch(
+        "PRAGMA journal_mode=WAL;\
+         CREATE TABLE session_v2(id TEXT,parent_id TEXT,directory TEXT,title TEXT,model TEXT,agent TEXT,time_created INTEGER,time_updated INTEGER,time_archived INTEGER);\
+         CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,seq INTEGER,time_created INTEGER,time_updated INTEGER,data TEXT);\
+         CREATE TABLE session_part(message_id TEXT,session_id TEXT,ordinal INTEGER,type TEXT,call_id TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);\
+         INSERT INTO session_v2 VALUES('ses-parts',NULL,'/fixture','Parts','{}','build',1793707200000,1793707200000,NULL);\
+         INSERT INTO session_message VALUES('m1','ses-parts','user',1,1793707200000,1793707200000,'{\"text\":\"run the probe\"}');\
+         INSERT INTO session_message VALUES('m2','ses-parts','assistant',2,1793707200000,1793707200000,'{\"content\":[]}');",
+    )
+    .unwrap();
+    let tool = serde_json::json!({"type":"tool","id":"c1","name":"shell","state":{"status":"completed","input":{"command":"printf"},"content":[{"type":"text","text":format!("result {TERM}")}]}});
+    let text = serde_json::json!({"type":"text","text":"printed harbor-reply-q4"});
+    for (ord, part) in [tool, text].iter().enumerate() {
+        con.execute(
+            "INSERT INTO session_part VALUES('m2','ses-parts',?1,?2,NULL,1793707200000,1793707200000,?3)",
+            params![ord as i64, part["type"].as_str().unwrap(), part.to_string()],
+        )
+        .unwrap();
+    }
+    drop(con);
+    let xdg = Path::new("");
+    assert_eq!(find_in(home.path(), xdg, "results", &[TERM]), ["ses-parts"]);
+    // The reply lives in a text part of its own.
+    assert_eq!(
+        find_in(home.path(), xdg, "assistant", &["harbor-reply-q4"]),
+        ["ses-parts"]
+    );
+    // Terms from two different parts still intersect to the session.
+    assert_eq!(
+        find_in(home.path(), xdg, "all", &[TERM, "harbor-reply-q4"]),
+        ["ses-parts"]
+    );
 }
 
 #[test]

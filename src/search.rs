@@ -245,10 +245,31 @@ fn sql_candidates(
         "select distinct session_id from session_message where type in ({}) and data like ?",
         vec!["?"; types.len()].join(",")
     );
+    // OpenCode 2.x keeps assistant text and tool calls in `session_part`, not inline.
+    // Only the part types the scope's roles come from: `text` gives assistant events,
+    // `tool` gives tool calls and results.
+    let mut part_types = Vec::new();
+    if roles.contains(&"assistant") {
+        part_types.push("text".to_owned());
+    }
+    if roles.iter().any(|r| matches!(*r, "tool" | "result")) {
+        part_types.push("tool".to_owned());
+    }
+    let part_sql = format!(
+        "select distinct session_id from session_part where type in ({}) and data like ?",
+        vec!["?"; part_types.len()].join(",")
+    );
+    let parts =
+        !part_types.is_empty() && crate::storage::sqlite::table_exists(&con, "session_part")?;
     for (i, like) in likes.into_iter().enumerate() {
         let mut args: Vec<String> = types.iter().map(|t| t.to_string()).collect();
-        args.push(like);
-        let got = query(&sql, args)?;
+        args.push(like.clone());
+        let mut got = query(&sql, args)?;
+        if parts {
+            let mut args = part_types.clone();
+            args.push(like);
+            got.extend(query(&part_sql, args)?);
+        }
         if i == 0 {
             ids = got;
         } else {

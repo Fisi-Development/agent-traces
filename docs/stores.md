@@ -50,7 +50,7 @@ Surveyed 2026-09-23 on the author's machines; the counts and dates below come fr
 
 ## OpenCode
 
-- **Store.** `~/.local/share/opencode/opencode.db`. `session_v2` (`id` `ses_…`, `parent_id`, `directory`, `title`, `model` JSON, `time_created`/`time_updated` epoch ms) and `session_message` (`session_id`, `seq`, `type` `user`/`assistant`/`synthetic`/`system`/`compaction`, `data` JSON). Assistant `data.content` blocks: `text`, `reasoning`, `tool` (`name`, `state.input`, `state.content`, `state.status`).
+- **Store.** `~/.local/share/opencode/opencode.db`. `session_v2` (`id` `ses_…`, `parent_id`, `directory`, `title`, `model` JSON, `time_created`/`time_updated` epoch ms) and `session_message` (`session_id`, `seq`, `type` `user`/`assistant`/`synthetic`/`system`/`compaction`, `data` JSON). OpenCode 2.x (seen on 2.4.5) leaves assistant `data.content` empty and writes each part to `session_part` (`message_id` = `session_message.id`, `session_id`, `ordinal`, `type`, `call_id`, `time_created`, `data` JSON), ordered by message `seq` then `ordinal`. Older stores held the same blocks inline in `data.content`; the adapter reads parts when a message has them and the inline blocks otherwise. Block and part types: `text`, `reasoning`, `tool` (`id`, `name`, `state.input`, `state.content` as `[{type:"text",text}]`, `state.status` `completed`/`error`, `state.error` as `{type,message}` on 2.x).
 - **Traps.** The `storage/` JSON tree stopped in April and the v1 `session`/`message`/`part` tables stopped on 2026-09-18; both are superseded (v1 sessions were migrated into `session_v2`). Skill text arrives under `data.skills`, separate from the prompt `data.text`.
 
 ## Grok Build
