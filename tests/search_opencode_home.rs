@@ -133,3 +133,48 @@ fn a_set_xdg_data_home_reads_the_store_outside_home() {
     store(xdg.path(), "ses-xdg-home");
     assert_eq!(find(home.path(), xdg.path()), ["ses-xdg-home"]);
 }
+
+/// OpenCode keeps messages and parts as JSON text: a quoted term is stored as `\"`, and
+/// SQLite LIKE folds only ASCII case, so `échec` once missed a session that said `Échec`.
+#[test]
+fn find_matches_json_escaped_and_non_ascii_case_terms() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join(".local/share/opencode/opencode.db");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let con = Connection::open(&path).unwrap();
+    con.execute_batch(
+        "PRAGMA journal_mode=WAL;\
+         CREATE TABLE session_v2(id TEXT,parent_id TEXT,directory TEXT,title TEXT,model TEXT,agent TEXT,time_created INTEGER,time_updated INTEGER,time_archived INTEGER);\
+         CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,seq INTEGER,time_created INTEGER,time_updated INTEGER,data TEXT);\
+         CREATE TABLE session_part(message_id TEXT,session_id TEXT,ordinal INTEGER,type TEXT,call_id TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);\
+         INSERT INTO session_v2 VALUES('ses-esc',NULL,'/fixture','Esc','{}','build',1793707200000,1793707200000,NULL);\
+         INSERT INTO session_message VALUES('m2','ses-esc','assistant',2,1793707200000,1793707200000,'{\"content\":[]}');",
+    )
+    .unwrap();
+    let user = serde_json::json!({"text":"pin \"harbor-q7\" Échec"});
+    con.execute(
+        "INSERT INTO session_message VALUES('m1','ses-esc','user',1,1793707200000,1793707200000,?1)",
+        [user.to_string()],
+    )
+    .unwrap();
+    let text = serde_json::json!({"type":"text","text":"ÉCHEC in C:\\Temp"});
+    con.execute(
+        "INSERT INTO session_part VALUES('m2','ses-esc',0,'text',NULL,1793707200000,1793707200000,?1)",
+        [text.to_string()],
+    )
+    .unwrap();
+    drop(con);
+    let xdg = Path::new("");
+    assert_eq!(
+        find_in(home.path(), xdg, "prompts", &["\"harbor-q7\""]),
+        ["ses-esc"]
+    );
+    assert_eq!(
+        find_in(home.path(), xdg, "prompts", &["échec"]),
+        ["ses-esc"]
+    );
+    assert_eq!(
+        find_in(home.path(), xdg, "assistant", &["échec", "c:\\temp"]),
+        ["ses-esc"]
+    );
+}

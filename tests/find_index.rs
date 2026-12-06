@@ -247,8 +247,9 @@ fn the_index_answers_what_the_raw_scan_answers() {
         assert!(ids.contains(C4), "{term}: {ids}");
     }
     // A term with a double quote: the raw scan tests the JSON line, which escapes
-    // the quote, so it misses what the index (which stores the text) finds.
-    compare_with_raw(home, &["\"quoted phrase\"", "--in", "prompts"], true);
+    // the quote, so it also tries the escaped spelling and finds what the index
+    // (which stores the text) finds.
+    compare_with_raw(home, &["\"quoted phrase\"", "--in", "prompts"], false);
     let named = run(home, &["find", "ärger", "--in", "prompts", "--ids"]);
     assert!(named.stdout.contains(C4), "{}", named.stdout);
     assert_eq!(named.code, 0);
@@ -280,15 +281,15 @@ fn the_index_answers_what_the_raw_scan_answers() {
         0
     );
     assert!(run(home, &["find", "needle-result-only", "--in", "prompts"]).code == 1);
-    // The raw scan misses a quoted term (see above); the index finds it, as
-    // the prompt really contains it.
+    // The index and the raw scan both find a quoted term, as the prompt really
+    // contains it.
     assert_eq!(
         run(home, &["find", "\"quoted phrase\"", "--in", "prompts"]).code,
         0
     );
     assert_eq!(
         raw(home, &["find", "\"quoted phrase\"", "--in", "prompts"]).code,
-        1
+        0
     );
     assert!(
         run(home, &["find", "quoted phrase", "--in", "prompts", "--ids"])
@@ -363,6 +364,47 @@ fn the_raw_scan_keeps_letters_newer_than_the_regex_case_tables() {
         compare_with_raw(home, &[term, "--in", "prompts"], false);
         let ids = raw(home, &["find", term, "--in", "prompts", "--ids"]).stdout;
         assert!(ids.contains(C2) && !ids.contains(C1), "{term}: {ids}");
+    }
+}
+
+#[test]
+fn the_raw_scan_finds_a_term_the_line_holds_json_escaped() {
+    // A quote or backslash in a term is `\"` or `\\` on the raw line; both the file
+    // filter and the record reader once dropped the line before it was decoded.
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path();
+    claude(home, C1, &[user(0, "plain prompt")]);
+    claude(home, C2, &[user(0, "before \"quoted\" after")]);
+    claude(home, C3, &[user(0, "copy C:\\Temp\\x now")]);
+    for (term, want) in [("\"quoted\"", C2), ("c:\\temp", C3)] {
+        compare_with_raw(home, &[term, "--in", "prompts"], false);
+        let ids = raw(home, &["find", term, "--in", "prompts", "--ids"]).stdout;
+        assert!(ids.contains(want) && !ids.contains(C1), "{term}: {ids}");
+    }
+}
+
+#[test]
+fn the_raw_scan_finds_a_quote_spelled_as_an_escape_and_a_kelvin_sign() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path();
+    claude(home, C1, &[user(0, "plain prompt")]);
+    claude(home, C3, &[user(0, "probe \u{212a}elvinprobe")]);
+    // serde_json writes a quote as `\"`, so this spelling is written by hand.
+    fs::write(
+        home.join(format!(".claude/projects/w/{C2}.jsonl")),
+        "{\"type\":\"user\",\"uuid\":\"e0\",\"cwd\":\"/w\",\"timestamp\":\"2026-10-01T09:00:00Z\",\"message\":{\"content\":\"needle\\u0022tail\"}}\n",
+    )
+    .unwrap();
+    // An escaped slash, as some writers spell `/`, written by hand too.
+    fs::write(
+        home.join(format!(".claude/projects/w/{C4}.jsonl")),
+        "{\"type\":\"user\",\"uuid\":\"e0\",\"cwd\":\"/w\",\"timestamp\":\"2026-10-01T09:00:00Z\",\"message\":{\"content\":\"foo%\\/bar\"}}\n",
+    )
+    .unwrap();
+    for (term, want) in [("needle\"tail", C2), ("kelvinprobe", C3), ("foo%/bar", C4)] {
+        compare_with_raw(home, &[term, "--in", "prompts"], false);
+        let ids = raw(home, &["find", term, "--in", "prompts", "--ids"]).stdout;
+        assert!(ids.contains(want) && !ids.contains(C1), "{term}: {ids}");
     }
 }
 

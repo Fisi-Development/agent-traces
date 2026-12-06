@@ -170,6 +170,29 @@ fn decode_as<T: serde::de::DeserializeOwned>(raw: &[u8]) -> serde_json::Result<T
     serde_json::from_str(&clean)
 }
 
+/// A term as it appears inside a JSON string: quotes, backslashes and control
+/// characters escaped, the way the JSONL, OpenCode and T3 stores write it.
+pub fn json_content(term: &str) -> String {
+    let quoted = Value::from(term).to_string();
+    quoted[1..quoted.len() - 1].to_owned()
+}
+
+/// Whether a JSON writer may spell `c` as a `\u` escape: a non-ASCII character, an
+/// ASCII mark (quote, backslash, angle bracket, ampersand and the rest) or a control
+/// character. ASCII letters, digits and spaces are written as themselves.
+pub fn escapable(c: char) -> bool {
+    !c.is_ascii() || c.is_ascii_punctuation() || c.is_ascii_control()
+}
+
+/// Lowercase as `find`'s scorer does, with final sigma folded to `σ`: `to_lowercase`
+/// picks `ς` or `σ` from the neighbouring letters, and a raw line's neighbours (the
+/// `n` of a `\n` escape) are not the decoded text's. With that one context rule
+/// removed, lowercasing is per character, so a term the scorer finds in decoded text
+/// is found in the raw spelling of the same characters.
+pub fn fold(text: &str) -> String {
+    text.to_lowercase().replace('ς', "σ")
+}
+
 pub fn records<'a>(
     ctx: &'a Context,
     path: &Path,
@@ -187,7 +210,17 @@ pub fn records<'a>(
     let path = path.to_owned();
     // An empty needle matches every line, as before; the rest are SIMD finders
     // built once per file rather than a byte-window compare per line.
-    let needles = needles.unwrap_or_default();
+    // A needle JSON escapes (a quote or backslash) is spelled `\"` or `\\` on the raw
+    // line, so that spelling is a needle too.
+    let needles = needles
+        .unwrap_or_default()
+        .iter()
+        .flat_map(|n| {
+            let escaped = json_content(n);
+            let both = escaped != *n;
+            std::iter::once(n.clone()).chain(both.then_some(escaped))
+        })
+        .collect::<Vec<_>>();
     let any_empty = needles.iter().any(|n| n.is_empty());
     let finders = needles
         .iter()
@@ -195,14 +228,25 @@ pub fn records<'a>(
         .map(|n| memchr::memmem::Finder::new(n.as_bytes()).into_owned())
         .collect::<Vec<_>>();
     let filtering = !needles.is_empty() && !any_empty;
-    // A needle with a non-ASCII character is also tried against the line's
-    // Unicode-lowercased text, and a `\u` escape (which can spell it in any
-    // case) sends the line on to decode, where the real matcher decides.
-    let wide = needles
-        .iter()
-        .filter(|n| !n.is_ascii())
-        .map(|n| n.to_lowercase())
-        .collect::<Vec<_>>();
+    // A non-ASCII line whose needle may be spelled in a case the ASCII lowercase
+    // misses (a needle with a non-ASCII letter, or a line holding KELVIN SIGN or
+    // CAPITAL I WITH DOT ABOVE, which lowercase to ASCII `k` and `i`) is also tried
+    // against its Unicode fold. A `\u` escape can spell a non-ASCII letter or a mark
+    // (`\u0022` for `"`), so for a needle holding either it sends the line on to
+    // decode, where the real matcher decides. For a needle of ASCII letters and digits,
+    // a line is not decoded just for holding an escape (`ascii_needles_keep_the_byte_scan`):
+    // an ASCII letter, or KELVIN SIGN, written as `\u` is not looked for in the raw
+    // scan, as no writer of these files escapes letters. The SQL stores and the index
+    // decode escapes.
+    // JSON may also write `/` as an escaped slash.
+    let slash = needles.iter().any(|n| n.contains('/'));
+    let wide = needles.iter().any(|n| !n.is_ascii());
+    let folded = needles.iter().map(|n| fold(n)).collect::<Vec<_>>();
+    let may_escape = needles.iter().any(|n| n.chars().any(escapable));
+    let to_ascii = [
+        memchr::memmem::Finder::new("\u{212A}".as_bytes()).into_owned(),
+        memchr::memmem::Finder::new("\u{130}".as_bytes()).into_owned(),
+    ];
     let escape = memchr::memmem::Finder::new(b"\\u").into_owned();
     let mut raw = Vec::new();
     let mut lower = Vec::new();
@@ -232,14 +276,16 @@ pub fn records<'a>(
                 lower.clear();
                 lower.extend(raw.iter().map(u8::to_ascii_lowercase));
                 let keep = finders.iter().any(|f| f.find(&lower).is_some())
-                    || (!wide.is_empty()
-                        && (escape.find(&raw).is_some()
-                            || (!raw.is_ascii() && {
-                                // Lossy, as decode() is: an invalid byte must not hide
-                                // a line the decoded matcher would accept.
-                                let line = String::from_utf8_lossy(&raw).to_lowercase();
-                                wide.iter().any(|n| line.contains(n.as_str()))
-                            })));
+                    || (may_escape && escape.find(&raw).is_some())
+                    || (slash && memchr::memmem::find(&raw, b"\\/").is_some())
+                    || (!raw.is_ascii()
+                        && (wide || to_ascii.iter().any(|f| f.find(&raw).is_some()))
+                        && {
+                            // Lossy, as decode() is: an invalid byte must not hide
+                            // a line the decoded matcher would accept.
+                            let line = fold(&String::from_utf8_lossy(&raw));
+                            folded.iter().any(|n| line.contains(n.as_str()))
+                        });
                 if !keep {
                     ctx.skipped.set(ctx.skipped.get() + 1);
                     if let Err(e) = validate(&raw) {

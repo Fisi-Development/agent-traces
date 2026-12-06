@@ -1,4 +1,5 @@
 //! Python-reference search ranking, with an in-process streaming candidate scan.
+use crate::storage::jsonl::{escapable, fold, json_content};
 pub use crate::util::event_text;
 use crate::{
     adapters::opencode::OpenCode,
@@ -228,23 +229,25 @@ fn sql_candidates(
         return Ok(HashSet::new());
     }
     let con = crate::storage::sqlite::open(ctx, harness, &path)?;
+    register_may_hold(&con)?;
     let query = |sql: &str, args: Vec<String>| -> Result<HashSet<String>> {
         Ok(con
             .prepare(sql)?
             .query_map(params_from_iter(args), |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<_>>()?)
     };
-    let likes: Vec<String> = terms.iter().map(|t| format!("%{t}%")).collect();
     let mut ids = HashSet::new();
     let types = if roles.iter().all(|r| matches!(*r, "prompt" | "command")) {
         vec!["user"]
     } else {
         vec!["user", "assistant", "synthetic", "system"]
     };
-    let sql = format!(
-        "select distinct session_id from session_message where type in ({}) and data like ?",
-        vec!["?"; types.len()].join(",")
-    );
+    let sql = |cond: &str| {
+        format!(
+            "select distinct session_id from session_message where type in ({}) and {cond}",
+            vec!["?"; types.len()].join(",")
+        )
+    };
     // OpenCode 2.x keeps assistant text and tool calls in `session_part`, not inline.
     // Only the part types the scope's roles come from: `text` gives assistant events,
     // `tool` gives tool calls and results.
@@ -255,20 +258,23 @@ fn sql_candidates(
     if roles.iter().any(|r| matches!(*r, "tool" | "result")) {
         part_types.push("tool".to_owned());
     }
-    let part_sql = format!(
-        "select distinct session_id from session_part where type in ({}) and data like ?",
-        vec!["?"; part_types.len()].join(",")
-    );
+    let part_sql = |cond: &str| {
+        format!(
+            "select distinct session_id from session_part where type in ({}) and {cond}",
+            vec!["?"; part_types.len()].join(",")
+        )
+    };
     let parts =
         !part_types.is_empty() && crate::storage::sqlite::table_exists(&con, "session_part")?;
-    for (i, like) in likes.into_iter().enumerate() {
+    for (i, term) in terms.iter().enumerate() {
+        let (cond, term_args) = sql_term("data", term);
         let mut args: Vec<String> = types.iter().map(|t| t.to_string()).collect();
-        args.push(like.clone());
-        let mut got = query(&sql, args)?;
+        args.extend(term_args.iter().cloned());
+        let mut got = query(&sql(&cond), args)?;
         if parts {
             let mut args = part_types.clone();
-            args.push(like);
-            got.extend(query(&part_sql, args)?);
+            args.extend(term_args);
+            got.extend(query(&part_sql(&cond), args)?);
         }
         if i == 0 {
             ids = got;
@@ -286,13 +292,13 @@ fn t3_candidates(
     terms: &[String],
     roles: &[&str],
 ) -> Result<HashSet<String>> {
+    register_may_hold(con)?;
     let query = |sql: &str, args: Vec<String>| -> Result<HashSet<String>> {
         Ok(con
             .prepare(sql)?
             .query_map(params_from_iter(args), |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<_>>()?)
     };
-    let likes: Vec<String> = terms.iter().map(|t| format!("%{t}%")).collect();
     let (messages, text, tools) = if v2 {
         (
             "orchestration_v2_projection_messages",
@@ -306,7 +312,6 @@ fn t3_candidates(
             "select distinct thread_id from projection_thread_activities where kind='tool.completed'",
         )
     };
-    let mut ids = HashSet::new();
     let mut msg_roles = Vec::new();
     if roles.iter().any(|r| matches!(*r, "prompt" | "command")) {
         msg_roles.push("user".to_owned());
@@ -314,23 +319,191 @@ fn t3_candidates(
     if roles.contains(&"assistant") {
         msg_roles.push("assistant".to_owned());
     }
-    if !msg_roles.is_empty() {
-        let sql = format!(
-            "select distinct thread_id from {messages} where role in ({}) and {}",
-            vec!["?"; msg_roles.len()].join(","),
-            vec![format!("{text} like ?"); terms.len()].join(" and ")
-        );
-        msg_roles.extend(likes.clone());
-        ids.extend(query(&sql, msg_roles)?);
-    }
-    if roles.iter().any(|r| matches!(*r, "tool" | "result")) {
-        let sql = format!(
-            "{tools} and {}",
-            vec!["payload_json like ?"; terms.len()].join(" and ")
-        );
-        ids.extend(query(&sql, likes)?);
+    let tool_rows = roles.iter().any(|r| matches!(*r, "tool" | "result"));
+    // The scorer counts a thread that holds every term across its events, so each
+    // term finds its threads in any eligible row, and the threads are intersected,
+    // as OpenCode's sessions are.
+    let mut ids = HashSet::new();
+    for (i, term) in terms.iter().enumerate() {
+        let mut got = HashSet::new();
+        if !msg_roles.is_empty() {
+            let (cond, args) = sql_term(text, term);
+            let sql = format!(
+                "select distinct thread_id from {messages} where role in ({}) and {cond}",
+                vec!["?"; msg_roles.len()].join(","),
+            );
+            let mut all = msg_roles.clone();
+            all.extend(args);
+            got.extend(query(&sql, all)?);
+        }
+        if tool_rows {
+            // A v1 tool event takes its name and input from `summary` when the payload
+            // holds none (adapters/t3.rs), so either column may hold the term.
+            let columns: &[&str] = if v2 {
+                &["payload_json"]
+            } else {
+                &["payload_json", "summary"]
+            };
+            let (cond, args) = tool_term(columns, term);
+            got.extend(query(&format!("{tools} and {cond}"), args)?);
+        }
+        if i == 0 {
+            ids = got;
+        } else {
+            ids.retain(|id| got.contains(id));
+        }
     }
     Ok(ids)
+}
+/// The SQL condition, and its arguments, under which `column` may hold `term` as the
+/// scorer sees it: decoded and lowercased. A condition may keep extra rows; the scorer
+/// decides, but a row it would match must never be dropped here. A term holding `%`
+/// or `_` also keeps every row the LIKE prefilter before 0.4.25 kept, which read them
+/// as wildcards, so no row that prefilter let through is lost.
+fn sql_term(column: &str, term: &str) -> (String, Vec<String>) {
+    let held = format!("agent_traces_may_hold({column}, ?)");
+    if term.contains(['%', '_']) {
+        (
+            format!("({held} or {column} like ?)"),
+            vec![term.to_owned(), format!("%{term}%")],
+        )
+    } else {
+        (held, vec![term.to_owned()])
+    }
+}
+/// The condition under which a tool row may hold `term` across `columns`. A tool
+/// event's text joins its name and its input with a space (`util::event_text`), and the
+/// two can come from different columns (T3 v1 `summary`) or different JSON fields, so
+/// a term with spaces may span them: each of its words must be in some column. Only
+/// the longest few distinct words are checked, which keeps a superset and keeps a
+/// long phrase under SQLite's expression depth limit; the scorer checks the phrase.
+fn tool_term(columns: &[&str], term: &str) -> (String, Vec<String>) {
+    const MAX_WORDS: usize = 8;
+    let mut words: Vec<&str> = term.split_whitespace().collect();
+    if words.len() < 2 {
+        words = vec![term];
+    }
+    words.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
+    words.dedup();
+    words.truncate(MAX_WORDS);
+    let mut conds = Vec::new();
+    let mut args = Vec::new();
+    for word in words {
+        let mut any = Vec::new();
+        for column in columns {
+            let (cond, more) = sql_term(column, word);
+            any.push(cond);
+            args.extend(more);
+        }
+        conds.push(format!("({})", any.join(" or ")));
+    }
+    (conds.join(" and "), args)
+}
+/// What `agent_traces_may_hold` looks for, built once per statement from its constant
+/// term argument (SQLite auxiliary data).
+struct Needle {
+    /// The folded term and its folded JSON-escaped spelling.
+    forms: [String; 2],
+    /// A byte search that settles a match: an ASCII term's two spellings in ASCII case.
+    sure: Option<Regex>,
+    /// A byte search every row that may hold the term passes, apart from rows holding
+    /// a JSON escape that could spell any character (`\u`, `\/`), which are decoded.
+    /// For an ASCII term: KELVIN SIGN and CAPITAL I WITH DOT ABOVE, the only non-ASCII
+    /// letters that lowercase to ASCII. For a non-ASCII term: every character whose
+    /// lowercase holds the folded term's first non-ASCII character, from the same
+    /// Unicode tables the scorer uses. None when no such gate is sound.
+    gate: Option<Regex>,
+}
+impl Needle {
+    fn new(term: &str) -> std::result::Result<Self, regex::Error> {
+        let escaped = json_content(term);
+        let forms = [fold(term), fold(&escaped)];
+        let literals = |chars: &[char]| {
+            let alts: Vec<String> = chars
+                .iter()
+                .map(|c| regex::escape(&c.to_string()))
+                .collect();
+            RegexBuilder::new(&alts.join("|")).build()
+        };
+        let (sure, gate) = if term.is_ascii() {
+            let sure = RegexBuilder::new(&format!(
+                "{}|{}",
+                regex::escape(term),
+                regex::escape(&escaped)
+            ))
+            .case_insensitive(true)
+            .unicode(false)
+            .build()?;
+            (Some(sure), Some(literals(&['\u{212A}', '\u{130}'])?))
+        } else {
+            // A lossily decoded row holds U+FFFD for any invalid byte, so a term
+            // holding one gets no gate.
+            let gate = match forms[0].chars().find(|c| !c.is_ascii()) {
+                Some(x) if x != char::REPLACEMENT_CHARACTER => {
+                    let to_x: Vec<char> = (0..=0x10FFFFu32)
+                        .filter_map(char::from_u32)
+                        .filter(|c| c.to_lowercase().any(|l| l == x || (x == 'σ' && l == 'ς')))
+                        .collect();
+                    Some(literals(&to_x)?)
+                }
+                _ => None,
+            };
+            (None, gate)
+        };
+        Ok(Self { forms, sure, gate })
+    }
+    /// Whether a row may hold the term once decoded and lowercased like the scorer.
+    fn may_hold(&self, row: &[u8]) -> bool {
+        let found = |text: &str| {
+            let low = fold(text);
+            self.forms.iter().any(|f| low.contains(f.as_str()))
+        };
+        if self.sure.as_ref().is_some_and(|r| r.is_match(row)) {
+            return true;
+        }
+        let escapes = memchr::memmem::find(row, b"\\u").is_some()
+            || memchr::memmem::find(row, b"\\/").is_some();
+        if !escapes && self.gate.as_ref().is_some_and(|g| !g.is_match(row)) {
+            return false;
+        }
+        // Lossy, as the adapters decode: an invalid byte reads as U+FFFD.
+        let text = String::from_utf8_lossy(row);
+        if found(&text) {
+            return true;
+        }
+        // A row that may spell a character as an escape is also read as JSON and
+        // written back the way `json_content` spells the term. The row as stored was
+        // tried first: T3 v1 `text` is plain text, never decoded by the scorer.
+        escapes
+            && serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|v| found(&v.to_string()))
+    }
+}
+/// `agent_traces_may_hold(text, term)`: whether the row may hold the term as the
+/// scorer sees it (decoded, lowercased). A NULL or non-text row holds nothing.
+/// An ASCII term costs one ASCII-case byte search per row, as LIKE did, and a
+/// non-ASCII term one literal search; only rows that pass those, or hold a JSON
+/// escape, are lowercased, and only the latter are parsed. OpenCode and T3 write JSON
+/// with `JSON.stringify`, which keeps letters literal (on 6 Dec 2026 no row in either
+/// store escaped a character above U+007F, while about one in a hundred held `\u`
+/// from paths and terminal colour codes).
+fn register_may_hold(con: &rusqlite::Connection) -> rusqlite::Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    use rusqlite::types::ValueRef;
+    con.create_scalar_function(
+        "agent_traces_may_hold",
+        2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |f| {
+            let needle = f.get_or_create_aux(1, |term| match term {
+                ValueRef::Text(t) => Needle::new(&String::from_utf8_lossy(t)),
+                _ => Needle::new(""),
+            })?;
+            Ok(match f.get_raw(0) {
+                ValueRef::Text(b) | ValueRef::Blob(b) => needle.may_hold(b),
+                _ => false,
+            })
+        },
+    )
 }
 struct Doc {
     event: Event,
@@ -369,6 +542,53 @@ fn term_frequency(text: &str, term: &str) -> f64 {
         })
         .sum()
 }
+/// The line filter for one term: a raw transcript line that may hold it.
+fn term_pattern(t: &str) -> std::result::Result<Regex, regex::Error> {
+    // The term as a JSON line may spell it: a mark (a quote, backslash, angle
+    // bracket and so on) as itself, its short JSON escape or a `\u` escape. An
+    // ASCII letter spelled as `\u` is not looked for: no writer the stores use
+    // escapes one.
+    let spelled: String = t
+        .chars()
+        .map(|c| {
+            if !c.is_ascii() || !escapable(c) {
+                return regex::escape(&c.to_string());
+            }
+            let mut forms = vec![
+                regex::escape(&c.to_string()),
+                format!("\\\\u{:04x}", c as u32),
+            ];
+            let short = json_content(&c.to_string());
+            if short != c.to_string() {
+                forms.push(regex::escape(&short));
+            }
+            if c == '/' {
+                forms.push("\\\\/".into());
+            }
+            format!("(?:{})", forms.join("|"))
+        })
+        .collect();
+    // A non-ASCII term may be spelled with JSON `\u` escapes, so a file
+    // holding one stays a candidate. Simple case folding also misses the
+    // one character whose Unicode lowercase expands, U+0130 (to `i` and
+    // U+0307), and letters newer than the regex crate's case tables:
+    // the term's own lowercase and uppercase and U+0130 itself are
+    // alternatives too, and for an ASCII term with an `i`, U+0130 alone.
+    // The line filter and the decoded text then decide.
+    let pattern = if !t.is_ascii() {
+        format!(
+            "{spelled}|{}|{}|\\\\u|{}",
+            regex::escape(&t.to_lowercase()),
+            regex::escape(&t.to_uppercase()),
+            '\u{130}'
+        )
+    } else if t.to_ascii_lowercase().contains('i') {
+        format!("{spelled}|{}", '\u{130}')
+    } else {
+        spelled
+    };
+    RegexBuilder::new(&pattern).case_insensitive(true).build()
+}
 /// Select sessions whose raw sources contain every term without parsing their events.
 /// Keeps harness encounter order and the reference SQL role predicates.
 pub fn prefilter_candidates(
@@ -404,26 +624,7 @@ pub fn prefilter_candidates_multi(
         .map(|terms| {
             terms
                 .iter()
-                .map(|t| {
-                    // A non-ASCII term may be spelled with JSON `\u` escapes, so a file
-                    // holding one stays a candidate. Simple case folding also misses the
-                    // one character whose Unicode lowercase expands, U+0130 (to `i` and
-                    // U+0307), and letters newer than the regex crate's case tables:
-                    // the term's own lowercase and uppercase and U+0130 itself are
-                    // alternatives too. The line filter and the decoded text then decide.
-                    let pattern = if t.is_ascii() {
-                        regex::escape(t)
-                    } else {
-                        format!(
-                            "{}|{}|{}|\\\\u|{}",
-                            regex::escape(t),
-                            regex::escape(&t.to_lowercase()),
-                            regex::escape(&t.to_uppercase()),
-                            '\u{130}'
-                        )
-                    };
-                    RegexBuilder::new(&pattern).case_insensitive(true).build()
-                })
+                .map(|t| term_pattern(t))
                 .collect::<std::result::Result<Vec<_>, _>>()
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1004,8 +1205,38 @@ mod tests {
 #[cfg(test)]
 mod sql_tests {
     use super::*;
+    /// A phrase of more words than SQLite's expression depth (1000) still finds the
+    /// tool row that holds it: only a few of its words become conditions.
     #[test]
-    fn t3_prefilter_preserves_same_message_and_role_constraints() {
+    fn t3_prefilter_finds_a_long_phrase_in_a_tool_row() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp
+            .path()
+            .join(".t3")
+            .join("userdata")
+            .join("state.sqlite");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE projection_thread_messages(thread_id TEXT,role TEXT,text TEXT); CREATE TABLE projection_thread_activities(thread_id TEXT,kind TEXT,summary TEXT,payload_json TEXT);").unwrap();
+        let phrase = (0..1001)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let payload = serde_json::json!({"data": {"input": phrase}}).to_string();
+        con.execute(
+            "INSERT INTO projection_thread_activities VALUES ('long','tool.completed','shell',?1),('other','tool.completed','shell','{}')",
+            [payload],
+        )
+        .unwrap();
+        let mut ctx = Context::from_env();
+        ctx.home = temp.path().to_owned();
+        assert_eq!(
+            sql_candidates(&ctx, "t3", &[phrase], &["tool"]).unwrap(),
+            HashSet::from(["long".into()])
+        );
+    }
+    #[test]
+    fn t3_prefilter_keeps_role_constraints_and_terms_across_messages() {
         let temp = tempfile::tempdir().unwrap();
         let db = temp
             .path()
@@ -1014,13 +1245,13 @@ mod sql_tests {
             .join("state.sqlite");
         std::fs::create_dir_all(db.parent().unwrap()).unwrap();
         let writer = rusqlite::Connection::open(&db).unwrap();
-        writer.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE projection_thread_messages(thread_id TEXT,role TEXT,text TEXT); CREATE TABLE projection_thread_activities(thread_id TEXT,kind TEXT,payload_json TEXT); INSERT INTO projection_thread_messages VALUES ('same','user','alpha beta'),('split','user','alpha'),('split','user','beta'),('reply','assistant','alpha beta'); INSERT INTO projection_thread_activities VALUES ('tool','tool.completed','alpha beta');").unwrap();
+        writer.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE projection_thread_messages(thread_id TEXT,role TEXT,text TEXT); CREATE TABLE projection_thread_activities(thread_id TEXT,kind TEXT,summary TEXT,payload_json TEXT); INSERT INTO projection_thread_messages VALUES ('same','user','alpha beta'),('split','user','alpha'),('split','user','beta'),('reply','assistant','alpha beta'); INSERT INTO projection_thread_activities VALUES ('tool','tool.completed','shell','alpha beta'),('summary-only','tool.completed','progress 50% alpha beta','{}'),('span','tool.completed','50%','{\"data\":{\"input\":\"done, 50 percent done\"}}');").unwrap();
         let mut ctx = Context::from_env();
         ctx.home = temp.path().to_owned();
         let terms = vec!["alpha".into(), "beta".into()];
         assert_eq!(
             sql_candidates(&ctx, "t3", &terms, &["prompt"]).unwrap(),
-            HashSet::from(["same".into()])
+            HashSet::from(["same".into(), "split".into()])
         );
         assert_eq!(
             sql_candidates(&ctx, "t3", &terms, &["assistant"]).unwrap(),
@@ -1028,13 +1259,31 @@ mod sql_tests {
         );
         assert_eq!(
             sql_candidates(&ctx, "t3", &terms, &["tool"]).unwrap(),
-            HashSet::from(["tool".into()])
+            HashSet::from(["tool".into(), "summary-only".into()])
+        );
+        // A literal `%` found only in a v1 tool summary. As a LIKE wildcard it also
+        // keeps every row the earlier prefilter kept, here all of them.
+        assert!(
+            sql_candidates(&ctx, "t3", &["%".into()], &["tool"])
+                .unwrap()
+                .contains("summary-only")
+        );
+        assert_eq!(
+            sql_candidates(&ctx, "t3", &["alpha".into(), "50% alpha".into()], &["tool"]).unwrap(),
+            HashSet::from(["summary-only".into()])
+        );
+        // The event text joins the summary (the name) and the payload's input with a
+        // space, so a term may span the two columns.
+        assert!(
+            sql_candidates(&ctx, "t3", &["50% done".into()], &["tool"])
+                .unwrap()
+                .contains("span")
         );
         // The reader must coexist with an uncommitted WAL writer and see only committed data.
         writer.execute_batch("BEGIN IMMEDIATE; INSERT INTO projection_thread_messages VALUES ('uncommitted','user','alpha beta');").unwrap();
         assert_eq!(
             sql_candidates(&ctx, "t3", &terms, &["prompt"]).unwrap(),
-            HashSet::from(["same".into()])
+            HashSet::from(["same".into(), "split".into()])
         );
         writer.execute_batch("ROLLBACK").unwrap();
     }
@@ -1044,14 +1293,14 @@ mod sql_tests {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join(".t3").join("userdata");
         std::fs::create_dir_all(&dir).unwrap();
-        rusqlite::Connection::open(dir.join("state.sqlite")).unwrap().execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE projection_thread_messages(thread_id TEXT,role TEXT,text TEXT); CREATE TABLE projection_thread_activities(thread_id TEXT,kind TEXT,payload_json TEXT); INSERT INTO projection_thread_messages VALUES ('v1','user','alpha beta');").unwrap();
+        rusqlite::Connection::open(dir.join("state.sqlite")).unwrap().execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE projection_thread_messages(thread_id TEXT,role TEXT,text TEXT); CREATE TABLE projection_thread_activities(thread_id TEXT,kind TEXT,summary TEXT,payload_json TEXT); INSERT INTO projection_thread_messages VALUES ('v1','user','alpha beta');").unwrap();
         rusqlite::Connection::open(dir.join("statev2.sqlite")).unwrap().execute_batch(r#"PRAGMA journal_mode=WAL; CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT,role TEXT,payload_json TEXT); CREATE TABLE orchestration_v2_projection_turn_items(thread_id TEXT,type TEXT,status TEXT,payload_json TEXT); INSERT INTO orchestration_v2_projection_messages VALUES ('v2','user','{"text":"alpha beta"}'),('v2-split','user','{"text":"alpha"}'),('v2-split','user','{"text":"beta"}'),('v2-reply','assistant','{"text":"alpha beta"}'); INSERT INTO orchestration_v2_projection_turn_items VALUES ('v2-tool','command_execution','completed','{"output":"alpha beta"}'),('v2-running','command_execution','running','{"output":"alpha beta"}');"#).unwrap();
         let mut ctx = Context::from_env();
         ctx.home = temp.path().to_owned();
         let terms = vec!["alpha".into(), "beta".into()];
         assert_eq!(
             sql_candidates(&ctx, "t3", &terms, &["prompt"]).unwrap(),
-            HashSet::from(["v1".into(), "v2".into()])
+            HashSet::from(["v1".into(), "v2".into(), "v2-split".into()])
         );
         assert_eq!(
             sql_candidates(&ctx, "t3", &terms, &["assistant"]).unwrap(),
@@ -1063,10 +1312,107 @@ mod sql_tests {
         );
     }
 
+    /// The scorer lowercases decoded text, so the SQL prefilter must keep a thread
+    /// whose raw JSON holds a term only in escaped form (a quote or backslash) or in
+    /// another case of a non-ASCII letter, which SQLite LIKE does not fold.
+    #[test]
+    fn t3_prefilter_keeps_json_escaped_and_non_ascii_case_matches() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join(".t3").join("userdata");
+        std::fs::create_dir_all(&dir).unwrap();
+        rusqlite::Connection::open(dir.join("state.sqlite")).unwrap().execute_batch(r#"PRAGMA journal_mode=WAL; CREATE TABLE projection_thread_messages(thread_id TEXT,role TEXT,text TEXT); CREATE TABLE projection_thread_activities(thread_id TEXT,kind TEXT,summary TEXT,payload_json TEXT); INSERT INTO projection_thread_messages VALUES ('v1-quote','user','say "hi" there'),('v1-accent','user','ÉCHEC total'),('v1-none','user','nothing'); INSERT INTO projection_thread_activities VALUES ('v1-tool','tool.completed','shell','{"out":"C:\\temp \"hi\""}');"#).unwrap();
+        rusqlite::Connection::open(dir.join("statev2.sqlite")).unwrap().execute_batch(r#"PRAGMA journal_mode=WAL; CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT,role TEXT,payload_json TEXT); CREATE TABLE orchestration_v2_projection_turn_items(thread_id TEXT,type TEXT,status TEXT,payload_json TEXT); INSERT INTO orchestration_v2_projection_messages VALUES ('v2-quote','user','{"text":"say \"hi\" there"}'),('v2-accent','user','{"text":"Échec total"}'),('v2-none','user','{"text":"nothing"}'); INSERT INTO orchestration_v2_projection_turn_items VALUES ('v2-tool','command_execution','completed','{"output":"C:\\temp"}');"#).unwrap();
+        let mut ctx = Context::from_env();
+        ctx.home = temp.path().to_owned();
+        let find = |terms: &[&str], roles: &[&str]| {
+            let terms: Vec<String> = terms.iter().map(|t| t.to_string()).collect();
+            sql_candidates(&ctx, "t3", &terms, roles).unwrap()
+        };
+        assert_eq!(
+            find(&["\"hi\""], &["prompt"]),
+            HashSet::from(["v1-quote".into(), "v2-quote".into()])
+        );
+        assert_eq!(
+            find(&["échec"], &["prompt"]),
+            HashSet::from(["v1-accent".into(), "v2-accent".into()])
+        );
+        assert_eq!(
+            find(&["c:\\temp"], &["tool"]),
+            HashSet::from(["v1-tool".into(), "v2-tool".into()])
+        );
+        assert!(find(&["\"nothing else\""], &["prompt"]).is_empty());
+    }
+
+    /// Lowercasing the raw row must agree with lowercasing the decoded text: the `n` of
+    /// a `\n` escape made `Σ` lowercase to final `ς`, while the scorer, seeing a newline,
+    /// gets `σ`. A letter or quote spelled as a `\u` escape, a KELVIN SIGN that an
+    /// ASCII `k` matches once lowercased, and a literal `\u` in plain v1 text all stay
+    /// candidates.
+    #[test]
+    fn t3_prefilter_folds_like_the_scorer() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join(".t3").join("userdata");
+        std::fs::create_dir_all(&dir).unwrap();
+        rusqlite::Connection::open(dir.join("statev2.sqlite")).unwrap().execute_batch(r#"PRAGMA journal_mode=WAL; CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT,role TEXT,payload_json TEXT); CREATE TABLE orchestration_v2_projection_turn_items(thread_id TEXT,type TEXT,status TEXT,payload_json TEXT); INSERT INTO orchestration_v2_projection_messages VALUES ('sigma','user','{"text":"\nΣ"}'),('escaped','user','{"text":"\u00c9chec"}'),('quote','user','{"text":"needle\u0022tail"}'),('kelvin','user','{"text":"5 Kelvinprobe"}'),('none','user','{"text":"plain"}');"#).unwrap();
+        // T3 v1 keeps message text as typed: a literal `\u0041` there is not an escape.
+        rusqlite::Connection::open(dir.join("state.sqlite")).unwrap().execute_batch(r#"PRAGMA journal_mode=WAL; CREATE TABLE projection_thread_messages(thread_id TEXT,role TEXT,text TEXT); CREATE TABLE projection_thread_activities(thread_id TEXT,kind TEXT,summary TEXT,payload_json TEXT); INSERT INTO projection_thread_messages VALUES ('v1-literal','user','{"sample":"café \u0041"}');"#).unwrap();
+        let mut ctx = Context::from_env();
+        ctx.home = temp.path().to_owned();
+        let find =
+            |term: &str| sql_candidates(&ctx, "t3", &[term.to_owned()], &["prompt"]).unwrap();
+        assert_eq!(find("Σ"), HashSet::from(["sigma".into()]));
+        assert_eq!(find("échec"), HashSet::from(["escaped".into()]));
+        assert_eq!(find("needle\"tail"), HashSet::from(["quote".into()]));
+        assert_eq!(find("kelvinprobe"), HashSet::from(["kelvin".into()]));
+        let terms = vec!["café".to_owned(), "\\u0041".to_owned()];
+        assert_eq!(
+            sql_candidates(&ctx, "t3", &terms, &["prompt"]).unwrap(),
+            HashSet::from(["v1-literal".into()])
+        );
+    }
+
+    /// Round 3 of PR 2689: rows the scorer matches that a byte gate once dropped: a
+    /// KELVIN SIGN or an ASCII letter written as a JSON escape, an escaped slash,
+    /// a letter newer than the regex crate's Unicode tables in mixed case, and an
+    /// invalid byte the adapters decode as U+FFFD.
+    #[test]
+    fn sql_prefilter_keeps_rows_a_byte_gate_would_miss() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join(".t3").join("userdata");
+        std::fs::create_dir_all(&dir).unwrap();
+        rusqlite::Connection::open(dir.join("statev2.sqlite")).unwrap().execute_batch(r#"PRAGMA journal_mode=WAL; CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT,role TEXT,payload_json TEXT); CREATE TABLE orchestration_v2_projection_turn_items(thread_id TEXT,type TEXT,status TEXT,payload_json TEXT); INSERT INTO orchestration_v2_projection_messages VALUES ('kelvin','user','{"text":"\u212Aelvinprobe"}'),('letter','user','{"text":"n\u0065edleprobe"}'),('slash','user','{"text":"foo%\/bar"}'),('none','user','{"text":"plain"}');"#).unwrap();
+        rusqlite::Connection::open(dir.join("state.sqlite")).unwrap().execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE projection_thread_messages(thread_id TEXT,role TEXT,text TEXT); CREATE TABLE projection_thread_activities(thread_id TEXT,kind TEXT,summary TEXT,payload_json TEXT); INSERT INTO projection_thread_messages VALUES ('newer','user','x ' || char(42958, 42959)),('invalid','user',CAST(x'7374617274ff7461696c' AS TEXT));").unwrap();
+        let mut ctx = Context::from_env();
+        ctx.home = temp.path().to_owned();
+        let find =
+            |term: &str| sql_candidates(&ctx, "t3", &[term.to_owned()], &["prompt"]).unwrap();
+        assert_eq!(find("kelvinprobe"), HashSet::from(["kelvin".into()]));
+        assert_eq!(find("needleprobe"), HashSet::from(["letter".into()]));
+        assert_eq!(find("foo%/bar"), HashSet::from(["slash".into()]));
+        // Rust lowercases U+A7CE to U+A7CF; the scorer finds the pair as the term.
+        assert_eq!(find("\u{a7cf}\u{a7cf}"), HashSet::from(["newer".into()]));
+        assert_eq!(find("start\u{fffd}tail"), HashSet::from(["invalid".into()]));
+    }
+
+    /// A JSONL line holds a quoted term as `\"`; the line filter must still keep it.
+    #[test]
+    fn jsonl_prefilter_keeps_json_escaped_terms() {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        use std::io::Write;
+        writeln!(f, r#"{{"text":"say \"HI\" from C:\\Temp"}}"#).unwrap();
+        let p = vec![
+            term_pattern("\"hi\"").unwrap(),
+            term_pattern("c:\\temp").unwrap(),
+        ];
+        assert!(file_matches_inner(f.path(), &p).unwrap());
+        let p = vec![term_pattern("\"bye\"").unwrap()];
+        assert!(!file_matches_inner(f.path(), &p).unwrap());
+    }
+
     #[test]
     fn a_broken_t3_store_keeps_the_other_stores_matches() {
         let terms = vec!["alpha".into()];
-        let v1 = "PRAGMA journal_mode=WAL; CREATE TABLE projection_thread_messages(thread_id TEXT,role TEXT,text TEXT); CREATE TABLE projection_thread_activities(thread_id TEXT,kind TEXT,payload_json TEXT); INSERT INTO projection_thread_messages VALUES ('v1','user','alpha');";
+        let v1 = "PRAGMA journal_mode=WAL; CREATE TABLE projection_thread_messages(thread_id TEXT,role TEXT,text TEXT); CREATE TABLE projection_thread_activities(thread_id TEXT,kind TEXT,summary TEXT,payload_json TEXT); INSERT INTO projection_thread_messages VALUES ('v1','user','alpha');";
         let v2 = r#"PRAGMA journal_mode=WAL; CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT,role TEXT,payload_json TEXT); CREATE TABLE orchestration_v2_projection_turn_items(thread_id TEXT,type TEXT,status TEXT,payload_json TEXT); INSERT INTO orchestration_v2_projection_messages VALUES ('v2','user','{"text":"alpha"}');"#;
         // An empty v1 store, then a v2 store missing its turn-items table.
         let broken_v2 = "PRAGMA journal_mode=WAL; CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT,role TEXT,payload_json TEXT);";
