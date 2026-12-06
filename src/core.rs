@@ -405,6 +405,11 @@ pub fn scope_summary(ctx: &Context) -> String {
 }
 pub fn legacy_row(row: &Session) -> Session {
     let mut r = row.clone();
+    if let Some(map) = r.as_object_mut() {
+        // Internal sync-db watermarks from SQLite adapters must not leak into v1 JSON output.
+        map.remove("source_version");
+        map.remove("source_count");
+    }
     // Claude and Codex adapters read the stamp from the full first message
     // (launch::WINDOW); other rows fall back to the first_prompt excerpt.
     if row.get("launch_surface").is_none() {
@@ -932,5 +937,20 @@ mod merge_t3_tests {
             assert_eq!(out.len(), 1, "{order:?}");
             assert_eq!(out[0]["t3_thread"], "new", "{order:?}");
         }
+    }
+    #[test]
+    fn legacy_row_strips_internal_sync_watermarks() {
+        let row = json!({
+            "harness": "opencode",
+            "id": "ses_1",
+            "started": "2026-09-25T10:00:00Z",
+            "updated": "2026-09-25T10:00:02Z",
+            "source_version": [1790330402172i64, null, null],
+            "source_count": 4,
+        });
+        let out = legacy_row(&row);
+        assert!(out.get("source_version").is_none());
+        assert!(out.get("source_count").is_none());
+        assert_eq!(out["id"], "ses_1");
     }
 }
