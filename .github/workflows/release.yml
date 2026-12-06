@@ -107,8 +107,11 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
           # Staging for the publish job only; the release keeps the archives. Ninety-day
-          # artifacts filled the org's 500 MB free-plan quota on 27 Nov 2026.
-          retention-days: 1
+          # artifacts filled the org's 500 MB free-plan quota on 27 Nov 2026. Three days, not
+          # one, so a build host asleep overnight (a Windows or macOS job queued for a day)
+          # does not let the other targets' archives expire before publish; a run's four
+          # archives are about 13 MB.
+          retention-days: 3
 
   publish:
     needs: [version, archive]
