@@ -12,12 +12,7 @@ use std::path::PathBuf;
 pub struct OpenCode;
 impl OpenCode {
     pub(crate) fn path(ctx: &Context) -> PathBuf {
-        std::env::var_os("XDG_DATA_HOME")
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| ctx.home.join(".local").join("share"))
-            .join("opencode")
-            .join("opencode.db")
+        ctx.data_home().join("opencode").join("opencode.db")
     }
     fn query(&self, ctx: &Context, filter: &str, args: &[Value]) -> Result<Vec<Session>> {
         let path = Self::path(ctx);
@@ -227,11 +222,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut ctx = Context::from_env();
         ctx.home = dir.path().into();
-        // The path override is read from the environment, so skip this fixture if the host explicitly configured another store.
-        if std::env::var_os("XDG_DATA_HOME").is_some() {
-            return;
-        }
-        let path = OpenCode::path(&ctx);
+        // The host's XDG_DATA_HOME would point at its live store, so give this fixture its own
+        // data home and assert against it instead of skipping.
+        let data_home = dir.path().join("fixture-xdg");
+        let path = data_home.join("opencode").join("opencode.db");
+        ctx.data_home = Some(data_home);
+        assert_eq!(
+            OpenCode::path(&ctx),
+            path,
+            "read the fixture's XDG data home"
+        );
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let con = rusqlite::Connection::open(&path).unwrap();
         con.execute_batch("PRAGMA journal_mode=WAL;CREATE TABLE session_v2(id TEXT,parent_id TEXT,directory TEXT,title TEXT,model TEXT,agent TEXT,time_created INTEGER,time_updated INTEGER,time_archived INTEGER);CREATE TABLE session_message(session_id TEXT,type TEXT,data TEXT,time_created INTEGER,seq INTEGER);

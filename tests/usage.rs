@@ -1,3 +1,4 @@
+use agent_traces::{context::Context, usage};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
@@ -8,6 +9,7 @@ use std::{
 
 const CLAUDE: &str = "usage-claude";
 const CODEX: &str = "usage-codex";
+const ANTIGRAVITY: &str = "usage-antigravity";
 fn write(path: &Path, records: Vec<Value>) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(
@@ -64,6 +66,11 @@ fn run(home: &Path, args: &[&str]) -> Output {
         .env("USERPROFILE", home)
         .env("AGENT_TRACES_HOME", home)
         .env("AGENT_TRACES_CACHE", home.join("cache"))
+        // env_clear already drops these; the explicit removals keep the fixture pointed at its
+        // own stores if it ever stops clearing, instead of a test skipping on a host setting.
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
         .output()
         .unwrap()
 }
@@ -600,9 +607,6 @@ fn undated_claude_records_are_skipped_and_notes_go_to_stderr() {
 
 #[test]
 fn opencode_usage_counts_calls_and_windows_without_message_text() {
-    if std::env::var_os("XDG_DATA_HOME").is_some() {
-        return;
-    }
     let home = fixture();
     let path = home.path().join(".local/share/opencode/opencode.db");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -744,6 +748,133 @@ fn opencode_usage_counts_calls_and_windows_without_message_text() {
     assert_eq!(unreadable[0]["note"], "store unreadable");
     assert!(unreadable[0]["calls"].is_null());
     assert!(unreadable[0]["total_tokens"].is_null());
+}
+
+fn antigravity_path(home: &Path) -> std::path::PathBuf {
+    home.join(format!(
+        ".gemini/antigravity/brain/{ANTIGRAVITY}/.system_generated/logs/transcript.jsonl"
+    ))
+}
+#[test]
+fn antigravity_usage_sums_planner_responses_into_calls() {
+    let home = fixture();
+    let transcript = antigravity_path(home.path());
+    write(
+        &transcript,
+        vec![
+            json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-11-03T12:00:00Z","content":"usage please"}),
+            json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-11-03T12:00:10Z","model":"gemini-fixture","input_tokens":100,"cache_read_tokens":20,"output_tokens":30,"thinking_tokens":10,"content":"one","tool_calls":[{"id":"tc1","name":"read_file"},{"id":"tc2","name":"grep_search"}]}),
+            // An explicit total_tokens wins over the summed columns, and an empty
+            // model falls back to the row's model.
+            json!({"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-11-03T12:00:20Z","model":"","input_tokens":40,"cache_read_tokens":5,"output_tokens":60,"thinking_tokens":15,"total_tokens":500,"content":"two"}),
+            json!({"step_index":3,"source":"MODEL","type":"GENERIC","created_at":"2026-11-03T12:00:25Z","content":"not a call"}),
+            // A planner record with no token fields at all is not a call.
+            json!({"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-11-03T12:00:26Z","model":"gemini-fixture","content":"no usage"}),
+            json!({"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-11-03T12:00:30Z","model":"","input_tokens":7,"cache_read_tokens":3,"output_tokens":11,"thinking_tokens":4,"content":"three"}),
+        ],
+    );
+    let con = Connection::open(
+        home.path()
+            .join(".gemini/antigravity/conversation_summaries.db"),
+    )
+    .unwrap();
+    con.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE conversation_summaries(conversation_id TEXT,title TEXT,preview TEXT,workspace_uris TEXT,last_modified_time TEXT,parent_conversation_id TEXT,status TEXT);",
+    )
+    .unwrap();
+    con.execute(
+        "INSERT INTO conversation_summaries VALUES(?1,'Usage','','[\"file:///fixture\"]','2026-11-03T12:00:30Z','','DONE')",
+        [ANTIGRAVITY],
+    )
+    .unwrap();
+    drop(con);
+
+    let session = rows(run(home.path(), &["usage", ANTIGRAVITY, "--json"])).remove(0);
+    assert_eq!(session["id"], ANTIGRAVITY);
+    assert_eq!(session["harness"], "antigravity");
+    assert_eq!(session["model"], "gemini-fixture");
+    assert_eq!(session["path"], transcript.to_string_lossy().as_ref());
+    assert_eq!(session["calls"], 3);
+    assert_eq!(session["wall_s"], 30);
+    for (key, expected) in [
+        ("input_tokens", 147),
+        ("cache_read_tokens", 28),
+        ("cache_write_tokens", 0),
+        ("output_tokens", 101),
+        ("reasoning_tokens", 29),
+        ("total_tokens", 685),
+    ] {
+        assert_eq!(session[key], expected, "{key}");
+    }
+
+    let calls = rows(run(
+        home.path(),
+        &["usage", ANTIGRAVITY, "--calls", "--json"],
+    ));
+    assert_eq!(calls.len(), 3);
+    for (index, call) in calls.iter().enumerate() {
+        assert_eq!(call["id"], ANTIGRAVITY);
+        assert_eq!(call["harness"], "antigravity");
+        assert!(call["dedupe_key"].is_null());
+        assert_eq!(call["speed"], "standard");
+        assert!(call["reported_cost_usd"].is_null());
+        assert_eq!(
+            call["ts"],
+            [
+                "2026-11-03T12:00:10Z",
+                "2026-11-03T12:00:20Z",
+                "2026-11-03T12:00:30Z",
+            ][index]
+        );
+    }
+    assert_eq!(calls[0]["model"], "gemini-fixture");
+    assert_eq!(calls[0]["input_tokens"], 100);
+    assert_eq!(calls[0]["cache_read_tokens"], 20);
+    assert_eq!(calls[0]["cache_write_tokens"], 0);
+    assert_eq!(calls[0]["output_tokens"], 30);
+    assert_eq!(calls[0]["reasoning_tokens"], 10);
+    assert_eq!(calls[0]["total_tokens"], 160);
+    assert_eq!(calls[0]["tools"], json!(["read_file", "grep_search"]));
+    assert_eq!(calls[1]["total_tokens"], 500);
+    assert_eq!(calls[1]["tools"], json!([]));
+    assert_eq!(calls[2]["model"], "gemini-fixture");
+    assert_eq!(calls[2]["input_tokens"], 7);
+    assert_eq!(calls[2]["reasoning_tokens"], 4);
+    assert_eq!(calls[2]["total_tokens"], 25);
+
+    let window = rows(run(
+        home.path(),
+        &[
+            "usage",
+            ANTIGRAVITY,
+            "--since",
+            "2026-11-03T12:00:20Z",
+            "--json",
+        ],
+    ))
+    .remove(0);
+    assert_eq!(window["calls"], 2);
+    assert_eq!(window["total_tokens"], 525);
+}
+
+#[test]
+fn antigravity_missing_transcript_is_null_not_zero() {
+    // The adapter lists a session only when its transcript exists, so the guard
+    // only runs through extract's own contract: a row whose path is gone.
+    let home = tempfile::tempdir().unwrap();
+    let mut ctx = Context::from_env();
+    ctx.home = home.path().to_path_buf();
+    let transcript = antigravity_path(home.path());
+    let row = json!({"harness":"antigravity","id":ANTIGRAVITY,
+        "path":transcript.to_string_lossy(),"model":"gemini-fixture",
+        "started":"2026-11-03T12:00:00Z","updated":"2026-11-03T12:00:30Z"});
+    let (session, calls) = usage::extract(&ctx, &row, Value::Null);
+    assert_eq!(session["note"], "transcript not found");
+    assert!(calls.is_empty());
+    for key in ["calls", "input_tokens", "output_tokens", "total_tokens"] {
+        assert!(session[key].is_null(), "{key} should be null");
+    }
 }
 
 fn claude_record(id: Option<&str>, request: Option<&str>, output: u64) -> Value {

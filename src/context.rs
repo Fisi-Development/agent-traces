@@ -14,6 +14,9 @@ pub struct Context {
     pub home: PathBuf,
     pub cache_dir: PathBuf,
     pub out_dir: PathBuf,
+    /// A test's own XDG data home, so a fixture never reads the host's store.
+    #[cfg(test)]
+    pub data_home: Option<PathBuf>,
     pub now: DateTime<Utc>,
     pub host_id: Option<String>,
     pub self_ids: HashSet<String>,
@@ -57,6 +60,8 @@ impl Context {
             home,
             cache_dir,
             out_dir,
+            #[cfg(test)]
+            data_home: None,
             now,
             host_id: std::env::var("AGENT_TRACES_HOST_ID")
                 .ok()
@@ -86,6 +91,18 @@ impl Context {
             canonical_paths: RefCell::new(HashMap::new()),
             protected_sources: RefCell::new(HashSet::new()),
         }
+    }
+    /// The XDG data directory, which opencode's store honors. A test sets `data_home` instead of
+    /// skipping, so its fixture reads its own store whatever the host configured.
+    pub fn data_home(&self) -> PathBuf {
+        #[cfg(test)]
+        if let Some(path) = &self.data_home {
+            return path.clone();
+        }
+        std::env::var_os("XDG_DATA_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.home.join(".local").join("share"))
     }
     pub fn protect_source(&self, path: &Path) {
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());

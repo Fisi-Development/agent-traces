@@ -220,11 +220,7 @@ fn sql_candidates(
         }
         return Ok(ids);
     }
-    let path = std::env::var_os("XDG_DATA_HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| ctx.home.join(".local").join("share"))
-        .join("opencode")
-        .join("opencode.db");
+    let path = ctx.data_home().join("opencode").join("opencode.db");
     if !path.exists() {
         return Ok(HashSet::new());
     }
