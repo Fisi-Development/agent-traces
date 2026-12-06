@@ -103,7 +103,7 @@ pub fn decode(raw: &[u8]) -> serde_json::Result<Value> {
 
 // Unlike IgnoredAny, deserialize_any validates UTF-8, surrogate pairs, number
 // range and nesting depth just as Value does, without building a value tree.
-struct Validated;
+pub(crate) struct Validated;
 impl<'de> Deserialize<'de> for Validated {
     fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
         de.deserialize_any(Self)

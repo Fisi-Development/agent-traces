@@ -24,6 +24,7 @@ pub struct Context {
     malformed_records: RefCell<HashSet<(PathBuf, u64)>>,
     pub coverage: RefCell<Vec<Coverage>>,
     pub skipped: Cell<usize>,
+    pub(crate) normalized_sync: Cell<bool>,
     /// Reuse store listings across the id resolutions in a single usage call.
     pub memo_stores: Cell<bool>,
     pub(crate) t3_resolve: RefCell<Option<ResolveMemo>>,
@@ -79,6 +80,7 @@ impl Context {
             malformed_records: RefCell::new(HashSet::new()),
             coverage: RefCell::new(vec![]),
             skipped: Cell::new(0),
+            normalized_sync: Cell::new(false),
             memo_stores: Cell::new(false),
             t3_resolve: RefCell::new(None),
             claude_files: RefCell::new(HashMap::new()),

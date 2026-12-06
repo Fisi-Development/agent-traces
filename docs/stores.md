@@ -67,11 +67,14 @@ Surveyed 2026-09-23 on the author's machines; the counts and dates below come fr
 - **IDE coverage.** IDE conversations stored only in `<home>/conversations/*.pb` do not appear in session listings. `agent-traces where` reports how many `.pb` conversations lack a JSONL transcript.
 - **Subagents.** Child conversations link to their parent via `parent_conversation_id` in `conversation_summaries`.
 
+## Hermes
+
+The CLI reads `$HERMES_HOME/state.db`, or `%LOCALAPPDATA%/hermes/state.db` on Windows and `~/.hermes/state.db` elsewhere. It probes `sessions` and `messages` for optional fields, including parent IDs, token totals, tool calls and result IDs. A session with `origin_json.imported_from` is represented by its source harness. Only the host storing a native Hermes transcript can return it.
+
 ## Stores without an adapter
 
 - **Cursor** (last used May 2026). IDE chats: `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb`, table `cursorDiskKV`, keys `composerData:<id>` (session) and `bubbleId:<id>:<bubble>` (messages); trust the embedded `createdAt`, not file mtimes. cursor-agent CLI: `~/.cursor/projects/*/agent-transcripts/*.jsonl`.
 - **Gemini CLI** (last used May 2026). `~/.gemini/tmp/<slug-or-hash>/chats/session-*.json`; `~/.gemini/projects.json` maps registered cwds. Antigravity `.pb` files are undecoded.
-- **Hermes.** `~/.hermes/state.db`: `sessions` (`cwd`, `title`, `model`, `parent_session_id`, `origin_json.imported_from` for sessions imported from Claude or Codex) and `messages` (`role`, `content`, `tool_calls`), with `messages_fts`. `~/.hermes/sessions/` is empty and `~/.hermes/hermes-agent/` is the app build. Few local rows; most use appears to be on a remote gateway.
 - **Claude desktop.** `~/Library/Application Support/Claude/claude-code-sessions` and `local-agent-mode-sessions` hold metadata with a `cliSessionId` pointer into a Claude home; no message bodies.
 - **context-mode.** `<home>/context-mode/sessions/*.db` per harness home: `session_meta`, `session_events` (`user_prompt` in full, `turn_end.last_assistant_message` truncated, decisions, findings). Session ids equal the harness ids; shard filenames are not unique across homes. The Codex sidecar stopped writing on 2026-09-03.
 - **Empty or irrelevant.** Codex desktop app support dir (Chromium profile), Conductor (`session_messages` empty), CodexBar (quota only), Zed `threads.db` (empty), Warp (no local store).
@@ -142,3 +145,26 @@ part of output. A transcript with no usage records produces zero counts; a
 missing transcript, an unsupported harness and a T3 thread without a provider
 transcript report null counts with a note. Wall
 time is the whole-second difference between the session row's start and update.
+
+## Normalized database
+
+`sync-db` writes scrubbed session metadata, events and their file, commit and skill references to `traces.sqlite` in the CLI cache. `--db PATH` selects another database. The local store uses schema version 1. JSONL sources resume from a byte offset plus a SHA-256 of the preceding 4 KiB. A changed tail or changed mutable SQLite session replaces that source's rows in a transaction. T3 contributes thread metadata and relationships. Provider stores supply the transcript text.
+
+An external TOML file selected by `--scope-config PATH` or `AGENT_TRACES_SCOPE_CONFIG` supplies ordered `[[rule]]` tables. Each rule sets `scope` and can list case-insensitive regular expressions for `path`, `repo` and `branch`. The first rule with a match in any field wins. Without a configuration, the scope is `unknown`.
+
+```toml
+schema = 1
+default = "unknown"
+
+[[rule]]
+scope = "personal"
+path = ["^/work/sample/"]
+```
+
+`sql` accepts one read-only SELECT over the public projections. Use `mcp` and `traces_search` for FTS5 MATCH queries. The JSON SQL reply has `columns`, positional `rows` and `truncated`. The five MCP tool schemas are in [mcp-tools.json](../schemas/mcp-tools.json).
+
+`export-delta` starts with a `header` record containing the schema version, starting cursor and local coverage. A `session_upsert` carries `session_id`, `session` and the host's `source_key`. Each `events_append` or `events_replace` carries `session_id`, `host` and `events`. Each event contains its file, commit and skill references. Apply replacements to the given session and host in one transaction. Deduplicate replayed appends by `event_key`. Exported session IDs are harness-qualified. The final `cursor` record gives the next position. The cursor file advances after the output is written. Use one cursor per destination and keep the output until the consumer acknowledges it.
+
+Relationship updates use `t3_alias` with a separately scoped `alias` object.
+A single T3 thread can emit multiple `t3_alias` records.
+Consumers upsert each alias by `(t3_thread_id, provider, native_session_id)`.

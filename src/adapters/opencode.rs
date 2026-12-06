@@ -39,10 +39,32 @@ impl OpenCode {
             );
             return Ok(vec![]);
         }
+        let watermark_fields = if ctx.normalized_sync.get() {
+            // Native layouts with independently stamped message/part rows can
+            // mutate without updating session_v2.time_updated.
+            let mut fields = String::new();
+            for (table, id) in [
+                ("session_message", "message_updated"),
+                ("session_part", "part_updated"),
+            ] {
+                let columns = db::query(
+                    &con,
+                    "select name from pragma_table_info(?)",
+                    &[json!(table)],
+                )?;
+                let has = |name: &str| columns.iter().any(|col| col["name"].as_str() == Some(name));
+                if has("session_id") && has("time_updated") {
+                    fields.push_str(&format!(",(select max(n.time_updated) from {table} n where n.session_id=session_v2.id) as {id}"));
+                }
+            }
+            fields
+        } else {
+            String::new()
+        };
         let rows = match db::query(
             &con,
             &format!(
-                "select id,parent_id,directory,title,model,agent,time_created,time_updated,time_archived from session_v2 {filter}"
+                "select id,parent_id,directory,title,model,agent,time_created,time_updated,time_archived{watermark_fields} from session_v2 {filter}"
             ),
             args,
         ) {
@@ -54,7 +76,7 @@ impl OpenCode {
         };
         ctx.cover("opencode", Some(&path), "sessions", "read", None);
         Ok(rows.iter().map(|r| {let model:Value=serde_json::from_str(s(r,"model")).unwrap_or(Value::Null);
-            json!({"harness":"opencode","home":ctx.tilde(path.parent().unwrap()),"id":r["id"],"parent":r["parent_id"],"kind":if truth(&r["parent_id"]){"subagent"}else{"main"},"cwd":r["directory"],"branch":null,"title":r["title"],"first_prompt":null,"started":db::stamp(&r["time_created"]),"updated":db::stamp(&r["time_updated"]),"model":model["id"],"path":format!("{}#session={}",ctx.tilde(&path),s(r,"id")),"archived":truth(&r["time_archived"])})
+            json!({"harness":"opencode","home":ctx.tilde(path.parent().unwrap()),"id":r["id"],"parent":r["parent_id"],"kind":if truth(&r["parent_id"]){"subagent"}else{"main"},"cwd":r["directory"],"branch":null,"title":r["title"],"first_prompt":null,"started":db::stamp(&r["time_created"]),"updated":db::stamp(&r["time_updated"]),"source_version":[r["time_updated"].clone(),r["message_updated"].clone(),r["part_updated"].clone()],"model":model["id"],"path":format!("{}#session={}",ctx.tilde(&path),s(r,"id")),"archived":truth(&r["time_archived"])})
         }).collect())
     }
 }
@@ -109,6 +131,7 @@ impl StoreAdapter for OpenCode {
     ) -> Result<Box<dyn Iterator<Item = Event> + 'a>> {
         let path = Self::path(ctx);
         let con = db::open(ctx, "opencode", &path)?;
+        con.execute_batch("BEGIN")?;
         // `select *`: stores from before `session_message.id` have no id column.
         let rows = match db::query(
             &con,
@@ -130,8 +153,9 @@ impl StoreAdapter for OpenCode {
         };
         let mut out = Vec::new();
         for r in rows {
+            let first = out.len();
             let ts = parse_ts(&r["time_created"]);
-            let d = match serde_json::from_str::<Value>(s(&r, "data")) {
+            let mut d = match serde_json::from_str::<Value>(s(&r, "data")) {
                 Ok(v) => v,
                 Err(e) => {
                     ctx.diagnostic(
@@ -143,6 +167,7 @@ impl StoreAdapter for OpenCode {
                     continue;
                 }
             };
+            let omitted = crate::scrub::omit_blobs(&mut d);
             match s(&r, "type") {
                 "user" => {
                     let text = s(&d, "text");
@@ -161,7 +186,14 @@ impl StoreAdapter for OpenCode {
                         Some(list) => {
                             for (raw, part_ts) in list {
                                 match serde_json::from_str::<Value>(raw) {
-                                    Ok(b) => block_events(&b, part_ts.or(ts), &model, &mut out),
+                                    Ok(mut b) => {
+                                        let omitted = crate::scrub::omit_blobs(&mut b);
+                                        let start = out.len();
+                                        block_events(&b, part_ts.or(ts), &model, &mut out);
+                                        for event in &mut out[start..] {
+                                            event.blob_omitted = omitted;
+                                        }
+                                    }
                                     Err(e) => ctx.diagnostic(
                                         "malformed_record",
                                         Some("opencode"),
@@ -181,6 +213,20 @@ impl StoreAdapter for OpenCode {
                 "compaction" => out.push(Event::new("system", "[compacted]", ts)),
                 "synthetic" | "system" => out.push(Event::new("notice", s(&d, "text"), ts)),
                 _ => {}
+            }
+            let native_id = opt_s(&r, "id").unwrap_or_else(|| r["seq"].to_string());
+            let skills = skills(&d["skills"]);
+            if first == out.len() && (omitted || !skills.is_empty()) {
+                out.push(Event::new("notice", "", ts));
+            }
+            for event in &mut out[first..] {
+                event.native_id = Some(native_id.clone());
+                event.blob_omitted |= omitted;
+            }
+            if let Some(event) = out.get_mut(first) {
+                event.skills = skills;
+                event.input_tokens = d["tokens"]["input"].as_u64().unwrap_or(0);
+                event.output_tokens = d["tokens"]["output"].as_u64().unwrap_or(0);
             }
         }
         Ok(Box::new(out.into_iter()))
@@ -246,9 +292,22 @@ fn block_events(
         "tool" => {
             let state = &b["state"];
             let mut e = Event::new("tool", "", ts);
-            e.name = opt_s(b, "name");
+            e.name = opt_s(b, "name").or_else(|| opt_s(b, "tool"));
             e.input = Some(state["input"].clone());
-            e.id = opt_s(b, "id");
+            e.id = opt_s(b, "id").or_else(|| opt_s(b, "callID"));
+            if let Some(files) = state["metadata"]["files"].as_array() {
+                e.files = files
+                    .iter()
+                    .filter_map(|file| {
+                        Some((
+                            file.as_str()
+                                .map(str::to_owned)
+                                .or_else(|| opt_s(file, "path"))?,
+                            opt_s(file, "op").unwrap_or_else(|| "change".to_owned()),
+                        ))
+                    })
+                    .collect();
+            }
             out.push(e);
             let mut body = state["content"].clone();
             if let Some(arr) = body.as_array() {
@@ -275,12 +334,47 @@ fn block_events(
                 // not when the call started.
                 let done = parse_ts(&b["time"]["completed"]).or(ts);
                 let mut e = Event::new("result", text, done);
-                e.tool_use_id = opt_s(b, "id");
+                e.tool_use_id = opt_s(b, "id").or_else(|| opt_s(b, "callID"));
+                e.name = opt_s(b, "name").or_else(|| opt_s(b, "tool"));
+                e.exit_code = state["metadata"]["exit_code"]
+                    .as_i64()
+                    .or_else(|| state["metadata"]["exit"].as_i64());
+                e.duration_ms = parse_ts(&b["time"]["completed"])
+                    .zip(parse_ts(&b["time"]["start"]))
+                    .map(|(end, start)| (end - start).num_milliseconds());
                 e.error = s(state, "status") == "error" || truth(&error);
                 out.push(e);
             }
         }
         _ => {}
+    }
+}
+
+fn skills(value: &Value) -> Vec<(String, Option<String>)> {
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|item| {
+                Some((
+                    item.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| opt_s(item, "name"))?,
+                    opt_s(item, "path"),
+                ))
+            })
+            .collect(),
+        Value::Object(items) => items
+            .iter()
+            .map(|(name, item)| {
+                (
+                    name.clone(),
+                    item.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| opt_s(item, "path")),
+                )
+            })
+            .collect(),
+        _ => Vec::new(),
     }
 }
 

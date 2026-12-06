@@ -480,7 +480,9 @@ impl StoreAdapter for Claude {
             }
             ctx.cover("claude", Some(&home), "sessions", "read", None);
         }
-        save_cache(ctx, &cache);
+        if !ctx.normalized_sync.get() {
+            save_cache(ctx, &cache);
+        }
         Ok(dedupe(rows))
     }
     fn resolve(&self, ctx: &Context, ident: &str) -> Result<Vec<Session>> {

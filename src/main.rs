@@ -80,6 +80,47 @@ impl Common {
 #[derive(Subcommand)]
 enum Command {
     Where,
+    /// Refresh the local normalized trace database
+    SyncDb {
+        #[arg(long)]
+        full: bool,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        scope_config: Option<PathBuf>,
+    },
+    /// Run one bounded, read-only SELECT
+    Sql {
+        statement: String,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+        #[arg(long, default_value_t = 5000)]
+        timeout_ms: u64,
+        #[arg(long, default_value_t = 1_048_576)]
+        max_bytes: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Serve local trace tools over stdio
+    Mcp {
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// Export normalized changes after a durable cursor
+    ExportDelta {
+        #[arg(long)]
+        cursor: PathBuf,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        scope_config: Option<PathBuf>,
+        #[arg(long, default_value_t = 5000)]
+        max_events: usize,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Bring the find index up to date for every indexed session
     Index {
         #[command(flatten)]
@@ -315,6 +356,10 @@ impl Command {
     fn name(&self) -> &'static str {
         match self {
             Self::Where => "where",
+            Self::SyncDb { .. } => "sync-db",
+            Self::Sql { .. } => "sql",
+            Self::Mcp { .. } => "mcp",
+            Self::ExportDelta { .. } => "export-delta",
             Self::Index { .. } => "index",
             Self::T3 { .. } => "t3",
             Self::Ls { .. } => "ls",
@@ -605,6 +650,84 @@ fn execute_with_writers(
     stderr: &mut dyn Write,
 ) -> Result<CommandOutput> {
     match cmd {
+        Command::SyncDb {
+            full,
+            db,
+            scope_config,
+        } => {
+            let result =
+                agent_traces::traces_db::sync(ctx, db.as_deref(), scope_config.as_deref(), *full)?;
+            Ok(CommandOutput {
+                stdout: format!("{}\n", serde_json::to_string(&result)?),
+                ..Default::default()
+            })
+        }
+        Command::Sql {
+            statement,
+            db,
+            limit,
+            timeout_ms,
+            max_bytes,
+            json,
+        } => {
+            use agent_traces::{sql_query, traces_db};
+            let path = traces_db::path(ctx, db.as_deref());
+            let result = sql_query::query(
+                &path,
+                statement,
+                sql_query::Bounds {
+                    limit: *limit,
+                    timeout_ms: *timeout_ms,
+                    max_bytes: *max_bytes,
+                },
+            )?;
+            let text = if *json {
+                serde_json::to_string(&result)? + "\n"
+            } else {
+                let mut text = result.columns.join("\t") + "\n";
+                for row in &result.rows {
+                    text += &row
+                        .iter()
+                        .map(Value::to_string)
+                        .collect::<Vec<_>>()
+                        .join("\t");
+                    text.push('\n');
+                }
+                if result.truncated {
+                    text.push_str("[row limit reached]\n");
+                }
+                text
+            };
+            if text.len() > *max_bytes {
+                bail!("serialized SQL response exceeds --max-bytes");
+            }
+            // The result has already passed through the store scrubber. Write
+            // JSON directly so generic presentation redaction cannot alter it.
+            stdout.write_all(text.as_bytes()).map_err(stdout_error)?;
+            Ok(CommandOutput::default())
+        }
+        Command::Mcp { db } => {
+            agent_traces::mcp::serve(db.as_deref(), io::stdin().lock(), stdout)?;
+            Ok(CommandOutput::default())
+        }
+        Command::ExportDelta {
+            cursor,
+            db,
+            scope_config,
+            max_events,
+            out,
+        } => {
+            agent_traces::export_delta::export(
+                ctx,
+                db.as_deref(),
+                cursor,
+                scope_config.as_deref(),
+                *max_events,
+                out.as_deref(),
+                stdout,
+            )?;
+            Ok(CommandOutput::default())
+        }
         Command::T3 { command } => {
             use agent_traces::adapters::{t3::T3, t3_query};
             let (value, json) = match command {
@@ -1598,11 +1721,6 @@ fn execute_with_writers(
                     "gemini",
                     "~/.gemini/tmp/*/chats",
                     "session-*.json; no adapter",
-                ),
-                (
-                    "hermes",
-                    "~/.hermes/state.db",
-                    "sessions + messages tables; few local rows; ignore ~/.hermes/sessions and hermes-agent/",
                 ),
                 (
                     "context-mode",

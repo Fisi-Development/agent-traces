@@ -34,6 +34,70 @@ fn matches_v2(row: &Session, id: &str, native_matches: &HashSet<&str>) -> bool {
 }
 
 impl T3 {
+    /// Only the narrow projections needed to attach a provider transcript or
+    /// a child thread. The normalized sync never opens a T3 message projection.
+    pub(crate) fn normalized_sessions(ctx: &Context) -> Result<Vec<Session>> {
+        match Self::open_v2(ctx)? {
+            Some(con) => Self.merged(ctx, &con, true),
+            None => Self.query_v1(ctx, "", &[]),
+        }
+    }
+
+    pub(crate) fn normalized_links(ctx: &Context) -> Result<(Vec<Value>, Vec<Value>)> {
+        let Some(con) = Self::open_v2(ctx)? else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        con.execute_batch("BEGIN")?;
+        let aliases = if db::table_exists(&con, "orchestration_v2_projection_provider_threads")? {
+            db::query(&con,
+                "select thread_id,driver as provider,cast(json_extract(payload_json,'$.nativeThreadRef.nativeId') as text) as native_session_id
+                from orchestration_v2_projection_provider_threads where json_valid(payload_json)", &[])?
+        } else {
+            Vec::new()
+        };
+        let table = "orchestration_v2_projection_subagents";
+        let edges = if db::table_exists(&con, table)? {
+            let fields = db::query(
+                &con,
+                "select name from pragma_table_info(?)",
+                &[json!(table)],
+            )?;
+            let has = |name: &str| fields.iter().any(|row| row["name"] == name);
+            let get = |name: &str| {
+                if has(name) {
+                    name.to_owned()
+                } else {
+                    format!("null as {name}")
+                }
+            };
+            let child = if has("payload_json") {
+                let column = if has("child_thread_id") {
+                    "child_thread_id"
+                } else {
+                    "null"
+                };
+                format!("coalesce({column},case when json_valid(payload_json) then
+                    coalesce(json_extract(payload_json,'$.childThreadId'),json_extract(payload_json,'$.child.threadId'))
+                    end) as child_thread_id")
+            } else {
+                get("child_thread_id")
+            };
+            db::query(
+                &con,
+                &format!(
+                    "select thread_id as parent_t3_thread_id,{child},{},{},{} from {table} order by updated_at,thread_id",
+                    get("provider"),
+                    get("status"),
+                    get("updated_at")
+                ),
+                &[],
+            )?
+        } else {
+            Vec::new()
+        };
+        Ok((aliases, edges))
+    }
+
     pub(crate) fn prompt_links(ctx: &Context) -> Result<Vec<Value>> {
         let Some(con) = Self::open_v2(ctx)? else {
             return Ok(vec![]);
@@ -319,12 +383,26 @@ impl T3 {
             }
         }
     }
-    fn query_v2(ctx: &Context, con: &rusqlite::Connection) -> Result<Vec<Session>> {
+    fn query_v2(
+        ctx: &Context,
+        con: &rusqlite::Connection,
+        metadata_only: bool,
+    ) -> Result<Vec<Session>> {
         let path = Self::path_v2(ctx);
-        let rows = db::query(con, "
+        let (latest, messages) = if metadata_only {
+            ("null as latest_user_message_at", "")
+        } else {
+            (
+                "lm.latest_user_message_at",
+                "left join (select thread_id, max(created_at) as latest_user_message_at
+              from orchestration_v2_projection_messages where role='user'
+              group by thread_id) lm on lm.thread_id=t.thread_id",
+            )
+        };
+        let rows = db::query(con, &format!("
             select t.thread_id, t.title, t.created_at, t.updated_at, t.archived_at,
               t.provider_instance_id, t.payload_json, p.workspace_root,
-              lm.latest_user_message_at,
+              {latest},
               pt.driver, pt.payload_json as provider_payload,
               case when exists(select 1 from orchestration_v2_projection_runs
                 where thread_id=t.thread_id and status in ('preparing','starting','running','waiting'))
@@ -332,9 +410,7 @@ impl T3 {
                 where thread_id=t.thread_id order by ordinal desc limit 1) end as status
             from orchestration_v2_projection_threads t
             left join projection_projects p on p.project_id=t.project_id
-            left join (select thread_id, max(created_at) as latest_user_message_at
-              from orchestration_v2_projection_messages where role='user'
-              group by thread_id) lm on lm.thread_id=t.thread_id
+            {messages}
             left join orchestration_v2_projection_provider_threads pt on pt.provider_thread_id=coalesce(
               (select provider_thread_id from orchestration_v2_projection_provider_threads
                where thread_id=t.thread_id and provider_thread_id=t.active_provider_thread_id),
@@ -342,7 +418,7 @@ impl T3 {
                where thread_id=t.thread_id
                  and coalesce(json_extract(payload_json,'$.nativeThreadRef.nativeId'),'') <> ''
                order by updated_at desc limit 1))
-            where t.deleted_at is null", &[])
+            where t.deleted_at is null"), &[])
             .inspect_err(|e| db::report(ctx, "t3", &path, e))?;
         ctx.cover("t3", Some(&path), "sessions", "read", None);
         Ok(rows.iter().map(|r| {
@@ -363,14 +439,19 @@ impl T3 {
                 "status":r["status"], "archived":!r["archived_at"].is_null()})
         }).collect())
     }
-    fn merged(&self, ctx: &Context, con: &rusqlite::Connection) -> Result<Vec<Session>> {
+    fn merged(
+        &self,
+        ctx: &Context,
+        con: &rusqlite::Connection,
+        metadata_only: bool,
+    ) -> Result<Vec<Session>> {
         let ids = db::query(
             con,
             "select thread_id from orchestration_v2_projection_threads",
             &[],
         )?;
         let ids: HashSet<_> = ids.iter().map(|r| s(r, "thread_id")).collect();
-        let mut rows = Self::query_v2(ctx, con)?;
+        let mut rows = Self::query_v2(ctx, con, metadata_only)?;
         rows.extend(
             self.query_v1(ctx, "", &[])?
                 .into_iter()
@@ -505,7 +586,7 @@ impl StoreAdapter for T3 {
         _subagents: bool,
     ) -> Result<Vec<Session>> {
         let mut rows = match Self::open_v2(ctx)? {
-            Some(con) => self.merged(ctx, &con)?,
+            Some(con) => self.merged(ctx, &con, false)?,
             None => self.query_v1(ctx, "", &[])?,
         };
         if let Some(since) = since {
@@ -533,7 +614,7 @@ impl StoreAdapter for T3 {
                 .collect();
                 *memo = Some(ResolveMemo {
                     native_threads,
-                    rows: self.merged(ctx, &con)?,
+                    rows: self.merged(ctx, &con, false)?,
                 });
             }
             if let Some(memo) = memo.as_ref() {
@@ -557,7 +638,7 @@ impl StoreAdapter for T3 {
                 &[json!(id), json!(id)],
             )?;
             let ids: HashSet<_> = matches.iter().map(|r| s(r, "thread_id")).collect();
-            let mut rows = self.merged(ctx, &con)?;
+            let mut rows = self.merged(ctx, &con, false)?;
             rows.retain(|r| matches_v2(r, id, &ids));
             return Ok(rows);
         }

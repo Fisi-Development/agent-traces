@@ -21,6 +21,24 @@ pub struct Event {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<Value>,
+    #[serde(skip)]
+    pub exit_code: Option<i64>,
+    #[serde(skip)]
+    pub completed: bool,
+    #[serde(skip)]
+    pub duration_ms: Option<i64>,
+    #[serde(skip)]
+    pub blob_omitted: bool,
+    #[serde(skip)]
+    pub native_id: Option<String>,
+    #[serde(skip)]
+    pub files: Vec<(String, String)>,
+    #[serde(skip)]
+    pub skills: Vec<(String, Option<String>)>,
+    #[serde(skip)]
+    pub input_tokens: u64,
+    #[serde(skip)]
+    pub output_tokens: u64,
 }
 impl Event {
     pub fn new(role: &str, text: impl Into<String>, ts: Option<DateTime<Utc>>) -> Self {

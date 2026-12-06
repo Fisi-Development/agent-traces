@@ -1,0 +1,725 @@
+//! Synthetic integration holdouts for the normalized CLI.
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+};
+use tempfile::TempDir;
+
+struct Fixture(TempDir);
+impl Fixture {
+    fn new() -> Self {
+        Self(tempfile::tempdir().unwrap())
+    }
+    fn path(&self, path: &str) -> PathBuf {
+        self.0.path().join(path)
+    }
+    fn db(&self) -> Connection {
+        Connection::open(self.path("cache/traces.sqlite")).unwrap()
+    }
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agent-traces"));
+        command
+            .env("AGENT_TRACES_HOME", self.0.path())
+            .env("AGENT_TRACES_CACHE", self.path("cache"))
+            .env("XDG_DATA_HOME", self.path("data"))
+            .env("HERMES_HOME", self.path("hermes"))
+            .env("AGENT_TRACES_HOST_ID", "sample-host")
+            .env_remove("AGENT_TRACES_SCOPE_CONFIG")
+            .env_remove("CODEX_HOME")
+            .env_remove("CLAUDE_CONFIG_DIR");
+        command
+    }
+    fn run(&self, args: &[&str]) -> Output {
+        self.command().args(args).output().unwrap()
+    }
+    fn ok(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+    fn sync(&self) -> Value {
+        serde_json::from_str(&self.ok(&["sync-db"])).unwrap()
+    }
+    fn source(&self, path: &str, sql: &str) -> Connection {
+        let path = self.path(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let con = Connection::open(path).unwrap();
+        con.execute_batch(sql).unwrap();
+        con
+    }
+    fn mcp(&self, requests: &[Value]) -> Vec<Value> {
+        let mut process = self
+            .command()
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = process.stdin.take().unwrap();
+        for request in requests {
+            writeln!(input, "{request}").unwrap();
+        }
+        drop(input);
+        let out = process.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+}
+
+fn lines(path: &Path, rows: &[Value], append: bool) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .append(append)
+        .truncate(!append)
+        .open(path)
+        .unwrap();
+    for row in rows {
+        writeln!(file, "{row}").unwrap();
+    }
+}
+
+const ROLLOUT: &str = ".codex/sessions/2026/12/06/rollout-2026-12-06T13-00-00-11111111-aaaa-7bbb-8ccc-111111111111.jsonl";
+fn codex_records() -> Vec<Value> {
+    vec![
+        json!({"type":"session_meta","timestamp":"2026-12-06T21:00:00Z","payload":{"id":"sample-codex","cwd":"/work/sample","timestamp":"2026-12-06T21:00:00Z"}}),
+        json!({"type":"response_item","timestamp":"2026-12-06T21:00:01Z","payload":{"type":"function_call","name":"exec_command","call_id":"test-call","arguments":"{\"cmd\":\"echo example\"}"}}),
+        json!({"type":"event_msg","timestamp":"2026-12-06T21:00:02Z","payload":{"type":"item_completed","item":{"type":"CommandExecution","call_id":"test-call","aggregated_output":"oldindexword","exit_code":3,"duration_ms":420,"status":"failed"}}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"text":"evidence"}]}}),
+    ]
+}
+
+fn events(con: &Connection) -> Vec<(String, String, String, String, i64)> {
+    con.prepare("SELECT event_key,role,text,ts,seq FROM events ORDER BY seq")
+        .unwrap()
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+fn matches(con: &Connection, word: &str) -> i64 {
+    con.query_row(
+        "SELECT count(*) FROM events_fts WHERE events_fts MATCH ?",
+        [word],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+fn fts_integrity(con: &Connection) {
+    con.execute(
+        "INSERT INTO events_fts(events_fts,rank) VALUES('integrity-check',1)",
+        [],
+    )
+    .unwrap();
+}
+
+#[test]
+fn codex_split_parse_every_boundary_and_rewrite() {
+    let records = codex_records();
+    let full = Fixture::new();
+    lines(&full.path(ROLLOUT), &records, false);
+    full.sync();
+    let expected = events(&full.db());
+    assert_eq!(expected.len(), 3);
+    for cut in 1..records.len() {
+        let fixture = Fixture::new();
+        lines(&fixture.path(ROLLOUT), &records[..cut], false);
+        fixture.sync();
+        lines(&fixture.path(ROLLOUT), &records[cut..], true);
+        fixture.sync();
+        let con = fixture.db();
+        assert_eq!(events(&con), expected, "split at {cut}");
+        assert_eq!(fixture.sync()["changed"], 0);
+        let info = con
+            .query_row(
+                "SELECT tool_use_id,exit_code,duration_ms,is_error FROM v_tool_calls",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(info, ("test-call".into(), 3, 420, 1));
+        assert_eq!(matches(&con, "oldindexword"), 1);
+        let mut rewritten = records.clone();
+        rewritten[2]["payload"]["item"]["aggregated_output"] = json!("newindexword");
+        lines(&fixture.path(ROLLOUT), &rewritten, false);
+        assert_eq!(fixture.sync()["changed"], 1);
+        assert_eq!(matches(&con, "oldindexword"), 0);
+        assert_eq!(matches(&con, "newindexword"), 1);
+        assert_eq!(fixture.sync()["changed"], 0);
+        assert_eq!(events(&con).len(), 3);
+        fts_integrity(&con);
+    }
+}
+
+#[test]
+fn opencode_part_mutation_replaces_index_and_links() {
+    let fixture = Fixture::new();
+    let oc=fixture.source("data/opencode/opencode.db",
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE session_v2(id,parent_id,directory,title,model,agent,time_created,time_updated,time_archived);
+         CREATE TABLE session_message(id,session_id,seq,type,data,time_created);
+         CREATE TABLE session_part(message_id,session_id,ordinal,data,time_created,time_updated);
+         INSERT INTO session_v2 VALUES('oc-id',NULL,'/work/sample','test','{}',NULL,1796589330000,1796589330000,NULL);");
+    let prompt =
+        json!({"text":"Initial", "skills":[{"name":"sample","path":"/skills/sample/SKILL.md"}]});
+    let part = json!({"type":"tool","name":"edit","id":"edit1","state":{"status":"pending","input":{"filePath":"oldpathmarker.txt"}}});
+    oc.execute(
+        "INSERT INTO session_message VALUES('m1','oc-id',1,'user',?,1796589330000)",
+        [prompt.to_string()],
+    )
+    .unwrap();
+    oc.execute(
+        "INSERT INTO session_message VALUES('m2','oc-id',2,'assistant','{}',1796589330000)",
+        [],
+    )
+    .unwrap();
+    oc.execute(
+        "INSERT INTO session_part VALUES('m2','oc-id',0,?,1796589330000,1796589330000)",
+        [part.to_string()],
+    )
+    .unwrap();
+    fixture.sync();
+    let con = fixture.db();
+    assert_eq!(matches(&con, "oldpathmarker"), 1);
+    assert_eq!(
+        con.query_row("SELECT skill_name FROM session_skills", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "sample"
+    );
+
+    let done = json!({"type":"tool","name":"edit","id":"edit1","state":{"status":"completed",
+        "input":{"filePath":"newpathmarker.txt"},"content":"completedmarker"}});
+    oc.execute(
+        "UPDATE session_part SET data=?,time_updated=time_updated+1000",
+        [done.to_string()],
+    )
+    .unwrap();
+    assert_eq!(fixture.sync()["changed"], 1);
+    assert_eq!(matches(&con, "oldpathmarker"), 0);
+    assert_eq!(matches(&con, "completedmarker"), 1);
+    assert_eq!(
+        con.query_row("SELECT path FROM session_files", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "newpathmarker.txt"
+    );
+    assert_eq!(fixture.sync()["changed"], 0);
+    let before = events(&con);
+    fixture.ok(&["sync-db", "--full"]);
+    assert_eq!(events(&con), before);
+    fts_integrity(&con);
+}
+
+#[test]
+fn hermes_probes_columns_skips_imports_and_retains_tool_ids() {
+    let fixture = Fixture::new();
+    let con=fixture.source("hermes/state.db",
+        "CREATE TABLE sessions(id TEXT PRIMARY KEY,started_at REAL,title TEXT,parent_session_id TEXT,
+            origin_json TEXT,input_tokens INTEGER,output_tokens INTEGER,time_updated REAL,git_repo_root TEXT);
+         CREATE TABLE messages(id INTEGER PRIMARY KEY,session_id TEXT,role TEXT,timestamp REAL,
+            content TEXT,tool_calls TEXT,tool_call_id TEXT);
+         INSERT INTO sessions VALUES ('native',1796589330,'Test',NULL,NULL,21,9,1796589340,'/work/sample/');
+         INSERT INTO sessions VALUES ('mirror',1796589330,'Duplicate',NULL,'{\"imported_from\":\"codex\"}',0,0,1796589340,NULL);
+         INSERT INTO messages VALUES(1,'native','user',1796589331,'Look this up',NULL,NULL);
+         INSERT INTO messages VALUES(3,'native','tool',1796589333,'Hermes result',NULL,'id-call');
+         INSERT INTO messages VALUES(4,'mirror','user',1796589334,'duplicatemarker',NULL,NULL);");
+    let calls = json!([{"id":"id-call","function":{"name":"skill_view","arguments":"{\"name\":\"native-skill\"}"}}]);
+    con.execute(
+        "INSERT INTO messages VALUES(2,'native','assistant',1796589332,NULL,?,NULL)",
+        [calls.to_string()],
+    )
+    .unwrap();
+    assert_eq!(fixture.sync()["changed"], 1);
+    let traces = fixture.db();
+    assert_eq!(matches(&traces, "duplicatemarker"), 0);
+    assert_eq!(
+        traces
+            .query_row(
+                "SELECT repo FROM sessions WHERE session_id='native'",
+                [],
+                |r| { r.get::<_, String>(0) }
+            )
+            .unwrap(),
+        "sample"
+    );
+    assert_eq!(
+        traces
+            .query_row("SELECT result FROM v_tool_calls", [], |r| r
+                .get::<_, String>(0))
+            .unwrap(),
+        "Hermes result"
+    );
+    let usage = fixture.ok(&["usage", "hermes:native", "--json"]);
+    assert!(usage.contains("\"input_tokens\":21"), "{usage}");
+    con.execute(
+        "UPDATE messages SET content='replacementword',timestamp=timestamp+20 WHERE id=3",
+        [],
+    )
+    .unwrap();
+    assert_eq!(fixture.sync()["changed"], 1);
+    assert_eq!(matches(&traces, "replacementword"), 1);
+    fts_integrity(&traces);
+}
+
+#[test]
+fn t3_aliases_are_scoped_and_provider_messages_are_not_read() {
+    let fixture = Fixture::new();
+    let t3=fixture.source(".t3/userdata/statev2.sqlite",
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE orchestration_v2_projection_threads(thread_id,title,created_at,updated_at,archived_at,
+            provider_instance_id,payload_json,project_id,active_provider_thread_id,deleted_at);
+         CREATE TABLE projection_projects(project_id,workspace_root);
+         CREATE TABLE orchestration_v2_projection_provider_threads(provider_thread_id,thread_id,driver,payload_json,updated_at);
+         CREATE TABLE orchestration_v2_projection_runs(thread_id,status,ordinal);
+         CREATE TABLE orchestration_v2_projection_subagents(thread_id,child_thread_id,status,provider,updated_at);
+         INSERT INTO orchestration_v2_projection_threads VALUES
+            ('t3-parent','Parent','2026-12-06','2026-12-06',NULL,NULL,'{\"worktreePath\":\"/work/sample\"}',NULL,NULL,NULL),
+            ('t3-child','credential=aliasTest-12345','2026-12-06','2026-12-06',NULL,NULL,'{\"worktreePath\":\"/other/sample\"}',NULL,'pt',NULL);
+         INSERT INTO orchestration_v2_projection_subagents VALUES('t3-parent','t3-child','completed','codex','2026-12-06');
+         INSERT INTO orchestration_v2_projection_provider_threads VALUES('pt','t3-child','codex',
+            '{\"nativeThreadRef\":{\"nativeId\":\"sample-codex\"}}','2026-12-06');");
+    // This schema has no T3 messages table. A dependency on provider turn
+    // text would fail this sync or fail to emit the metadata below.
+    lines(&fixture.path(ROLLOUT), &codex_records(), false);
+    let config = fixture.path("scope.toml");
+    fs::write(
+        &config,
+        "schema=1\n[[rule]]\nscope='personal'\npath=['^/work/']\n",
+    )
+    .unwrap();
+    let args = ["sync-db", "--scope-config", config.to_str().unwrap()];
+    fixture.ok(&args);
+    let traces = fixture.db();
+    let expected:(String,String,String,String)=traces.query_row(
+        "SELECT parent_t3_thread_id,title,scope,parent_scope FROM t3_aliases WHERE t3_thread_id='t3-child'",[],
+        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+    assert_eq!(
+        expected,
+        (
+            "t3-parent".into(),
+            "credential=[LORE-REDACTED:secret]".into(),
+            "unknown".into(),
+            "personal".into()
+        )
+    );
+    assert_eq!(events(&traces).len(), 3);
+    let before: i64 = traces
+        .query_row("SELECT max(revision) FROM delta_log", [], |r| r.get(0))
+        .unwrap();
+    fixture.ok(&args);
+    let after: i64 = traces
+        .query_row("SELECT max(revision) FROM delta_log", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(before, after);
+    drop(t3);
+}
+
+#[test]
+fn negative_sql_and_serialized_budget() {
+    let fixture = Fixture::new();
+    lines(&fixture.path(ROLLOUT), &codex_records(), false);
+    fixture.sync();
+    for sql in [
+        "ATTACH DATABASE ':memory:' AS x",
+        "PRAGMA table_info(events)",
+        "DELETE FROM events",
+        "SELECT load_extension('example')",
+        "WITH RECURSIVE x(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM x WHERE i<3) SELECT * FROM x",
+        "SELECT 1; SELECT 2",
+        "SELECT 1; /* quit */ DELETE FROM events",
+        "SELECT * FROM sqlite_schema",
+        "SELECT * FROM watermarks",
+        "SELECT * FROM pragma_table_info('events')",
+    ] {
+        let out = fixture.run(&["sql", sql, "--json"]);
+        assert!(!out.status.success(), "accepted {sql}");
+        assert!(out.stdout.is_empty());
+    }
+    for limit in ["100", "1024"] {
+        let text = "\\".repeat(600);
+        assert!(
+            !fixture
+                .run(&[
+                    "sql",
+                    &format!("SELECT '{text}'"),
+                    "--max-bytes",
+                    limit,
+                    "--json"
+                ])
+                .status
+                .success()
+        );
+    }
+    let rows: Value = serde_json::from_str(&fixture.ok(&[
+        "sql",
+        "/* start */ SELECT ';' AS a UNION ALL SELECT 'b'; -- end",
+        "--limit",
+        "1",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(
+        rows,
+        json!({"columns":["a"],"rows":[[";"]],"truncated":true})
+    );
+    assert_eq!(events(&fixture.db()).len(), 3);
+}
+
+#[test]
+fn scrubbed_nested_blobs_cross_fields_and_claude_parent() {
+    let fixture = Fixture::new();
+    let parent = fixture.path(".claude/projects/sample/parent-sample.jsonl");
+    lines(
+        &parent,
+        &[
+            json!({"type":"user","uuid":"parent","timestamp":"2026-12-06T21:00:00Z","cwd":"/synthetic",
+        "message":{"content":"Begin"}}),
+        ],
+        false,
+    );
+    let child = fixture.path(".claude/projects/sample/parent-sample/subagents/agent-example.jsonl");
+    lines(
+        &child,
+        &[
+            json!({"type":"user","uuid":"example-1","message":{"content":[{"type":"text","text":"copy is itemPass-13456"},
+            {"type":"tool_result","tool_use_id":"cmd","content":[{"type":"text","text":"token=itemPass-13456"},
+             {"type":"image","source":{"type":"base64","media_type":"image/png","data":"U0VRUkVU"}}]}]}}),
+            json!({"type":"assistant","uuid":"example-2","message":{"model":"synthetic","usage":{"input_tokens":100,"output_tokens":25},
+            "content":[{"type":"thinking","thinking":"short thought","signature":"fingerprint-only"},
+            {"type":"tool_use","id":"tool","name":"Edit","input":{"file_path":"/tmp/itemPass-13456","auth_token":"itemPass-13456",
+             "nested":{"encrypted_content":"fingerprint-two"}}}]}}),
+        ],
+        false,
+    );
+    fixture.sync();
+    let con = fixture.db();
+    let found = events(&con);
+    assert!(
+        found.iter().any(|e| e.2.contains("[image image/png 6B]")),
+        "{found:?}"
+    );
+    assert!(
+        found
+            .iter()
+            .all(|e| !e.2.contains("itemPass") && !e.2.contains("fingerprint"))
+    );
+    let info: (String,i64,i64)=con.query_row("SELECT parent_session_id,input_tokens,output_tokens FROM sessions WHERE session_id='example'",[],
+        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    assert_eq!(info, ("parent-sample".into(), 100, 25));
+    assert!(
+        con.query_row(
+            "SELECT min(blob_omitted) FROM events WHERE session_id='example'",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        con.query_row("SELECT path FROM session_files", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "/tmp/[LORE-REDACTED:secret]"
+    );
+    assert!(found.iter().any(|e| e.3 == "1970-01-01T00:00:00Z"));
+}
+
+#[test]
+fn mcp_schema_and_search_and_delta_cursor() {
+    let fixture = Fixture::new();
+    let mut records = codex_records();
+    lines(&fixture.path(ROLLOUT), &records, false);
+    fixture.sync();
+    let requests = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"traces_search","arguments":{"query":"oldindexword"}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"traces_query","arguments":{"sql":"SELECT count(*) FROM events"}}}),
+    ];
+    let replies = fixture.mcp(&requests);
+    assert_eq!(replies.len(), 4);
+    assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(
+        replies[1]["result"]["tools"],
+        serde_json::from_str::<Value>(include_str!("../schemas/mcp-tools.json")).unwrap()
+    );
+    for reply in &replies[2..] {
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        assert_eq!(reply["result"]["structuredContent"]["source"], "local");
+        assert_eq!(
+            reply["result"]["structuredContent"]["coverage"]["codex"]["status"],
+            "read"
+        );
+    }
+    assert_eq!(
+        replies[2]["result"]["structuredContent"]["result"]["hits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let cursor = fixture.path("cursor.json");
+    let run = |count: &str| {
+        fixture
+            .ok(&[
+                "export-delta",
+                "--cursor",
+                cursor.to_str().unwrap(),
+                "--max-events",
+                count,
+            ])
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let first = run("1");
+    assert_eq!(first[0]["op"], "header");
+    assert_eq!(first[1]["op"], "session_upsert");
+    assert_eq!(first[1]["session"]["session_id"], "codex:sample-codex");
+    assert_eq!(first[2]["session_id"], "codex:sample-codex");
+    assert_eq!(first[2]["events"][0]["kind"], "tool_use");
+    assert_eq!(first[2]["events"][0]["is_error"], false);
+    assert_eq!(first[2]["op"], "events_append");
+    assert_eq!(first[2]["events"].as_array().unwrap().len(), 1);
+    let second = run("2");
+    assert_eq!(second[2]["events"].as_array().unwrap().len(), 2);
+    assert_eq!(run("2").len(), 2);
+    records[2]["payload"]["item"]["aggregated_output"] = json!("newword");
+    lines(&fixture.path(ROLLOUT), &records, false);
+    fixture.sync();
+    let previous = fs::read(&cursor).unwrap();
+    assert!(
+        !fixture
+            .run(&[
+                "export-delta",
+                "--cursor",
+                cursor.to_str().unwrap(),
+                "--max-events",
+                "2"
+            ])
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(&cursor).unwrap(), previous);
+    let replacement = run("3");
+    assert_eq!(replacement[2]["op"], "events_replace");
+    assert_eq!(replacement[2]["events"].as_array().unwrap().len(), 3);
+    assert_eq!(run("3").len(), 2);
+}
+
+#[test]
+fn partial_jsonl_and_two_hosts_preserve_source_history() {
+    let fixture = Fixture::new();
+    let rows = codex_records();
+    let path = fixture.path(ROLLOUT);
+    lines(&path, &rows[..2], false);
+    let completion = rows[2].to_string();
+    let cut = completion.len() / 2;
+    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(&completion.as_bytes()[..cut]).unwrap();
+    fixture.sync();
+    let con = fixture.db();
+    assert_eq!(events(&con).len(), 1);
+    file.write_all(&completion.as_bytes()[cut..]).unwrap();
+    writeln!(file).unwrap();
+    lines(&path, &rows[3..], true);
+    fixture.sync();
+    let first = events(&con);
+    assert_eq!(first.len(), 3);
+    let out = fixture
+        .command()
+        .env("AGENT_TRACES_HOST_ID", "second-host")
+        .arg("sync-db")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        con.query_row("SELECT count(*) FROM session_hosts", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        con.query_row("SELECT count(*) FROM sessions", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        con.query_row("SELECT count(DISTINCT event_key) FROM events", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        6
+    );
+    assert_eq!(fixture.sync()["changed"], 0);
+    fts_integrity(&con);
+}
+
+#[test]
+fn normalized_output_rejects_the_legacy_cache_path() {
+    let fixture = Fixture::new();
+    let path = fixture.path("cache/find-index-v4.sqlite");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"legacy cache sentinel").unwrap();
+    assert!(
+        !fixture
+            .run(&["sync-db", "--db", path.to_str().unwrap()])
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"legacy cache sentinel");
+}
+
+#[test]
+fn mcp_scope_filters_every_projection() {
+    let fixture = Fixture::new();
+    lines(&fixture.path(ROLLOUT), &codex_records(), false);
+    let config = fixture.path("scope.toml");
+    fs::write(
+        &config,
+        "schema=1\n[[rule]]\nscope='personal'\npath=['^/WORK/']\n",
+    )
+    .unwrap();
+    fixture.ok(&["sync-db", "--scope-config", config.to_str().unwrap()]);
+    fixture.db().execute(
+        "INSERT INTO sessions(session_id,scope,host,harness) VALUES('company-session','company','sample-host','codex')",
+        [],
+    ).unwrap();
+    let mut requests = Vec::new();
+    let mut call = |name: &str, arguments: Value| {
+        requests.push(json!({"jsonrpc":"2.0","id":requests.len()+1,
+            "method":"tools/call","params":{"name":name,"arguments":arguments}}));
+    };
+    call(
+        "traces_query",
+        json!({"sql":"SELECT count(*) FROM events","scope":"personal"}),
+    );
+    call(
+        "traces_query",
+        json!({"sql":"SELECT count(*) FROM events","scope":"company"}),
+    );
+    call(
+        "traces_query",
+        json!({"sql":"SELECT count(*) FROM main.events","scope":"company"}),
+    );
+    call(
+        "traces_query",
+        json!({"sql":"SELECT (WITH events AS (SELECT text FROM main.events) SELECT text FROM events LIMIT 1)","scope":"company"}),
+    );
+    call(
+        "traces_query",
+        json!({"sql":"SELECT count(*) FROM session_hosts","scope":"company"}),
+    );
+    call(
+        "traces_sessions_list",
+        json!({"scope":"personal","harness":"codex","limit":1}),
+    );
+    call(
+        "traces_read",
+        json!({"scope":"personal","session_id":"codex:sample-codex","kinds":["tool_result"],"offset":0}),
+    );
+    for sql in [
+        "SELECT count(*) FROM v_sessions_dedup",
+        "SELECT count(*) FROM main.v_sessions_dedup",
+        "SELECT count(*) FROM (SELECT 1 FROM main.v_sessions_dedup)",
+        "SELECT count(*) FROM main.v_tool_calls",
+        "SELECT result FROM v_tool_calls",
+        "SELECT count(*) FROM v_tool_calls",
+    ] {
+        call("traces_query", json!({"sql":sql,"scope":"personal"}));
+    }
+    call(
+        "traces_query",
+        json!({"sql":"SELECT count(*) FROM main.v_sessions_dedup"}),
+    );
+    let replies = fixture.mcp(&requests);
+    let result = |i: usize| &replies[i]["result"]["structuredContent"]["result"];
+    assert_eq!(result(0)["rows"], json!([[3]]), "{:?}", replies[0]);
+    assert_eq!(result(1)["rows"], json!([[0]]), "{:?}", replies[1]);
+    assert_eq!(replies[2]["result"]["isError"], true);
+    assert_eq!(replies[3]["result"]["isError"], true);
+    assert_eq!(result(4)["rows"], json!([[0]]), "{:?}", replies[4]);
+    assert_eq!(result(5)["sessions"][0]["scope"], "personal");
+    assert_eq!(result(6)["events"][0]["kind"], "item_completed");
+    assert_eq!(result(7)["rows"], json!([[1]]), "{}", replies[7]);
+    for reply in &replies[8..11] {
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        let error = reply["result"]["structuredContent"]["error"]
+            .as_str()
+            .unwrap();
+        assert!(
+            error.contains("prohibited") || error.contains("not authorized"),
+            "{reply}"
+        );
+    }
+    assert_eq!(
+        result(11)["rows"],
+        json!([["oldindexword"]]),
+        "{}",
+        replies[11]
+    );
+    assert_eq!(result(12)["rows"], json!([[1]]), "{}", replies[12]);
+    assert_eq!(result(13)["rows"], json!([[2]]), "{}", replies[13]);
+}
+
+#[test]
+fn mcp_reads_and_searches_large_events_with_bounded_responses() {
+    let fixture = Fixture::new();
+    lines(&fixture.path(ROLLOUT), &codex_records(), false);
+    fixture.sync();
+    let text = format!("zzz {}", "abc ".repeat(499_999));
+    fixture
+        .db()
+        .execute(
+            "UPDATE events SET text=? WHERE kind='item_completed'",
+            [&text],
+        )
+        .unwrap();
+    let requests = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"traces_read","arguments":{"session_id":"codex:sample-codex","kinds":["item_completed"],"max_chars":200}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"traces_search","arguments":{"query":"zzz"}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"traces_query","arguments":{"sql":"SELECT count(*) FROM events WHERE instr(text,'zzz')>0"}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"traces_query","arguments":{"sql":"SELECT text FROM events WHERE kind='item_completed'"}}}),
+    ];
+    let replies = fixture.mcp(&requests);
+    for reply in &replies[..3] {
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+    }
+    let result = |i: usize| &replies[i]["result"]["structuredContent"]["result"];
+    let event = &result(0)["events"][0];
+    assert_eq!(event["text_chars"], 2_000_000);
+    assert_eq!(event["text"], &text[..200]);
+    let hits = result(1)["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["event_key"], event["event_key"]);
+    assert!(hits[0]["snippet"].as_str().unwrap().contains("[zzz]"));
+    assert_eq!(result(2)["rows"], json!([[1]]));
+    assert_eq!(replies[3]["result"]["isError"], true);
+    assert_eq!(
+        replies[3]["result"]["structuredContent"]["error"],
+        "serialized SQL response exceeds --max-bytes"
+    );
+}

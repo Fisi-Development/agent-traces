@@ -600,6 +600,78 @@ pub(crate) fn codex_event(rec: &Value) -> Option<Event> {
         _ => None,
     }
 }
+/// The completion is a standalone record. Parsing after a watermark does not
+/// need to recover an earlier call from the rollout.
+pub(crate) fn completed_event(record: &Value) -> Option<Event> {
+    let payload = &record["payload"];
+    if s(record, "type") != "event_msg" || s(payload, "type") != "item_completed" {
+        return None;
+    }
+    let item = &payload["item"];
+    let known = [
+        "CommandExecution",
+        "McpToolCall",
+        "FileChange",
+        "command_execution",
+        "mcp_tool_call",
+        "file_change",
+        "commandExecution",
+        "mcpToolCall",
+        "fileChange",
+    ];
+    let (kind, item) = if known.contains(&s(item, "type")) {
+        (s(item, "type"), item)
+    } else {
+        known
+            .iter()
+            .find_map(|&kind| item.get(kind).map(|item| (kind, item)))?
+    };
+    let mut event = Event::new(
+        "result",
+        item.get("aggregated_output")
+            .or_else(|| item.get("output"))
+            .or_else(|| item.get("result"))
+            .map_or_else(String::new, crate::adapters::claude::body),
+        parse_ts(&record["timestamp"]),
+    );
+    event.completed = true;
+    event.tool_use_id = opt_s(item, "call_id")
+        .or_else(|| opt_s(item, "callId"))
+        .or_else(|| opt_s(payload, "call_id"))
+        .or_else(|| opt_s(item, "id"));
+    event.name = opt_s(item, "name")
+        .or_else(|| opt_s(item, "tool"))
+        .or_else(|| Some(kind.to_owned()));
+    event.exit_code = item["exit_code"]
+        .as_i64()
+        .or_else(|| item["exitCode"].as_i64());
+    event.duration_ms = item["duration_ms"]
+        .as_i64()
+        .or_else(|| item["durationMs"].as_i64())
+        .or_else(|| payload["duration_ms"].as_i64());
+    event.error = event.exit_code.is_some_and(|code| code != 0)
+        || matches!(s(item, "status"), "failed" | "error" | "declined")
+        || truth(&item["is_error"])
+        || truth(&item["isError"])
+        || truth(&item["error"])
+        || truth(&item["result"]["isError"]);
+    if let Some(changes) = item["changes"].as_array() {
+        event.files.extend(changes.iter().filter_map(|change| {
+            Some((
+                opt_s(change, "path")?,
+                opt_s(change, "kind").unwrap_or_else(|| "change".to_owned()),
+            ))
+        }));
+    } else if let Some(changes) = item["changes"].as_object() {
+        event.files.extend(
+            changes
+                .keys()
+                .map(|path| (path.to_owned(), "change".to_owned())),
+        );
+    }
+    Some(event)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

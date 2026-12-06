@@ -44,6 +44,7 @@ pub fn adapters() -> Vec<Box<dyn StoreAdapter>> {
         Box::new(crate::adapters::opencode::OpenCode),
         Box::new(crate::adapters::grok::Grok),
         Box::new(crate::adapters::antigravity::Antigravity),
+        Box::new(crate::adapters::hermes::Hermes),
     ]
 }
 /// Adapter names in registry order. A command that lists, orders or counts
@@ -744,13 +745,13 @@ mod safety_tests {
     }
     #[test]
     fn ls_keep_matches_any_term_and_t3_membership() {
-        let linked = serde_json::json!({"harness": "claude", "id": "a1", "cwd": "/w/Infinitus-meta",
+        let linked = serde_json::json!({"harness": "claude", "id": "a1", "cwd": "/w/acme-meta",
             "title": "Fix ledger", "t3_thread": "mcp:71426afb", "t3_title": "Ledger"});
         let bare = serde_json::json!({"harness": "codex", "id": "b2", "cwd": "/w/harbor",
             "branch": "authz/waits", "title": "Waits", "first_prompt": "count permission waits"});
         let t3 = serde_json::json!({"harness": "t3", "id": "mcp:9", "title": "thread"});
         let terms = |ts: &[&str]| ts.iter().map(|t| t.to_string()).collect::<Vec<_>>();
-        assert!(ls_keep(&linked, &terms(&["infinitus"]), false));
+        assert!(ls_keep(&linked, &terms(&["acme"]), false));
         assert!(ls_keep(&linked, &terms(&["71426AFB"]), false));
         assert!(ls_keep(&bare, &terms(&["nomatch", "AUTHZ"]), false));
         assert!(ls_keep(&bare, &terms(&["permission waits"]), false));
@@ -763,27 +764,31 @@ mod safety_tests {
     #[test]
     fn addresses_name_a_harness_and_check_the_host() {
         let (only, id) =
-            split_address_on("claude:f91f78af@Bouncehouse.local", "bouncehouse").unwrap();
+            split_address_on("claude:f91f78af@Local-Example.local", "local-example").unwrap();
         assert_eq!((only, id.as_str()), (Some("claude"), "f91f78af"));
-        let (only, id) = split_address_on("t3:mcp:301cb290", "bouncehouse").unwrap();
+        let (only, id) = split_address_on("t3:mcp:301cb290", "local-example").unwrap();
         assert_eq!((only, id.as_str()), (Some("t3"), "mcp:301cb290"));
-        let (only, id) = split_address_on("mcp:301cb290", "bouncehouse").unwrap();
+        let (only, id) = split_address_on("mcp:301cb290", "local-example").unwrap();
         assert_eq!((only, id.as_str()), (None, "mcp:301cb290"));
-        let err = split_address_on("t3:7b0f5ce8@desktop-o91444g", "bouncehouse").unwrap_err();
+        let err = split_address_on("t3:7b0f5ce8@remote-example", "local-example").unwrap_err();
         assert!(
             err.to_string()
-                .contains("run `agent-traces show t3:7b0f5ce8` on desktop-o91444g")
+                .contains("run `agent-traces show t3:7b0f5ce8` on remote-example")
         );
         let row = serde_json::json!({"harness": "claude", "id": "f91f78af", "t3_thread": ""});
         assert_eq!(
-            address_on(&row, "bouncehouse"),
-            "claude:f91f78af@bouncehouse"
+            address_on(&row, "local-example"),
+            "claude:f91f78af@local-example"
         );
         let row =
             serde_json::json!({"harness": "codex", "id": "019a", "t3_thread": "mcp:301cb290"});
-        assert_eq!(address_on(&row, "mercury"), "t3:mcp:301cb290@mercury");
+        assert_eq!(
+            address_on(&row, "other-example"),
+            "t3:mcp:301cb290@other-example"
+        );
         assert_eq!(address_on(&row, ""), "t3:mcp:301cb290");
-        let (only, id) = split_address_on(&address_on(&row, "mercury"), "mercury").unwrap();
+        let (only, id) =
+            split_address_on(&address_on(&row, "other-example"), "other-example").unwrap();
         assert_eq!((only, id.as_str()), (Some("t3"), "mcp:301cb290"));
         assert_eq!(bare_thread_id("thread:abc"), "abc");
         assert_eq!(bare_thread_id("f91f78af-f067"), "f91f78af-f067");
@@ -792,9 +797,9 @@ mod safety_tests {
     fn an_address_reads_back_to_its_harness_and_id() {
         for (harness, id) in [("claude", "f91f78af-f067"), ("t3", "mcp:301cb290")] {
             let row = serde_json::json!({"harness": harness, "id": id});
-            let addr = address_on(&row, "bouncehouse");
-            assert_eq!(addr, format!("{harness}:{id}@bouncehouse"));
-            let (only, back) = split_address_on(&addr, "bouncehouse").unwrap();
+            let addr = address_on(&row, "local-example");
+            assert_eq!(addr, format!("{harness}:{id}@local-example"));
+            let (only, back) = split_address_on(&addr, "local-example").unwrap();
             assert_eq!((only, back.as_str()), (Some(harness), id));
         }
         let row = serde_json::json!({"harness": "codex", "id": "019a"});

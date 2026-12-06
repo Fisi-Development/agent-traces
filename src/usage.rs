@@ -54,7 +54,7 @@ pub fn session(ctx: &Context, id: &str) -> Result<(Value, Vec<Value>)> {
         }
     };
     if !t3_thread.is_null()
-        && !["t3", "opencode"].contains(&s(&row, "harness"))
+        && !["t3", "opencode", "hermes"].contains(&s(&row, "harness"))
         && !jsonl::exists(&ctx.expand(s(&row, "path")))
     {
         let thread = core::pick_one(ctx, id, false)?;
@@ -77,6 +77,25 @@ pub fn extract(ctx: &Context, row: &Session, t3_thread: Value) -> (Value, Vec<Va
         "output_tokens":null,"reasoning_tokens":null,"total_tokens":null});
     out["launch"] = json!({"surface":finalized["launch_surface"],"subject":finalized["launch_subject"],"launcher":finalized["launch_launcher"],"parent":finalized["launch_parent"]});
     let harness = s(row, "harness");
+    if harness == "hermes" {
+        for key in [
+            "input_tokens",
+            "output_tokens",
+            "cache_read_tokens",
+            "cache_write_tokens",
+            "reasoning_tokens",
+            "calls",
+        ] {
+            out[key] = row[key].clone();
+        }
+        if let (Some(input), Some(output)) =
+            (out["input_tokens"].as_u64(), out["output_tokens"].as_u64())
+        {
+            out["total_tokens"] = json!(input.saturating_add(output));
+        }
+        out["note"] = json!("Hermes records session totals without per-call token attribution");
+        return (out, call_rows);
+    }
     if harness == "opencode" {
         let path = OpenCode::path(ctx);
         let messages = sqlite::open(ctx, "opencode", &path).and_then(|con| {

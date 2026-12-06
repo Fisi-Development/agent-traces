@@ -327,9 +327,7 @@ pub fn live(ctx: &Context) -> Result<LiveResult> {
             if mine { "  [THIS SESSION]" } else { "" }
         ));
     }
-    let mut unsupported = core::harnesses_without_liveness();
-    // Hermes has no adapter yet, but still has an explicit coverage row.
-    unsupported.push("hermes");
+    let unsupported = core::harnesses_without_liveness();
     for &h in &unsupported {
         ctx.cover(
             h,
@@ -365,13 +363,7 @@ pub fn live(ctx: &Context) -> Result<LiveResult> {
 fn liveness_hint(harnesses: &[&str]) -> String {
     let unsupported = harnesses
         .iter()
-        .map(|name| {
-            if *name == "hermes" {
-                "Hermes".to_owned()
-            } else {
-                core::display_name(name)
-            }
-        })
+        .map(|name| core::display_name(name))
         .collect::<Vec<_>>();
     let verb = if unsupported.len() == 1 {
         "has"

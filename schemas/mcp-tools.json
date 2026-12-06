@@ -1,0 +1,183 @@
+[
+  {
+    "name": "traces_describe",
+    "description": "Views and columns readable in a scope, the traces_query limits, and coverage per host.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "scope": {
+          "type": "string",
+          "enum": [
+            "personal",
+            "company",
+            "fleet"
+          ],
+          "description": "personal, company or fleet"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "traces_sessions_list",
+    "description": "Sessions in a scope, deduplicated across T3 threads and provider sessions, newest first.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "since": {
+          "type": "string",
+          "description": "ISO 8601; sessions updated at or after this"
+        },
+        "until": {
+          "type": "string",
+          "description": "ISO 8601; sessions updated before this"
+        },
+        "harness": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string",
+          "description": "exact repo name"
+        },
+        "title": {
+          "type": "string",
+          "description": "case-insensitive substring of the title"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "personal",
+            "company",
+            "fleet"
+          ],
+          "description": "personal, company or fleet"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "traces_search",
+    "description": "Full-text search (simple dictionary). Ranks the newest 200 matches, so common words stay fast.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "websearch syntax: words, \"phrases\", -exclusions, or"
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "events",
+            "memory_docs"
+          ]
+        },
+        "since": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "personal",
+            "company",
+            "fleet"
+          ],
+          "description": "personal, company or fleet"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "query"
+      ]
+    }
+  },
+  {
+    "name": "traces_read",
+    "description": "One session's events in order, text cut at max_chars per event.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        },
+        "max_chars": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 20000
+        },
+        "kinds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "personal",
+            "company",
+            "fleet"
+          ],
+          "description": "personal, company or fleet"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "session_id"
+      ]
+    }
+  },
+  {
+    "name": "traces_query",
+    "description": "One read-only SELECT over the scope views (traces_describe lists them). No comments, no second statement, no DDL/DML/SET/COPY; 5 s statement timeout, row and byte caps.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "sql": {
+          "type": "string"
+        },
+        "max_rows": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "personal",
+            "company",
+            "fleet"
+          ],
+          "description": "personal, company or fleet"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "sql"
+      ]
+    }
+  }
+]

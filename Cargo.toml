@@ -1,6 +1,6 @@
 [package]
 name = "agent-traces"
-version = "0.4.25"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.93"
 description = "Read-only cross-harness coding-agent session discovery"
@@ -9,25 +9,27 @@ repository = "https://github.com/royalaid/agent-traces"
 publish = false
 
 [dependencies]
+aho-corasick = "1"
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 memchr = "2.8"
-rusqlite = { version = "0.38", features = ["bundled", "functions"] }
+rusqlite = { version = "0.38", features = ["bundled", "functions", "hooks", "limits"] }
 regex = "1"
 walkdir = "2"
 percent-encoding = "2"
 ruzstd = "0.9"
 sha2 = "0.10"
+tempfile = "3"
+toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Time"] }
 
 [dev-dependencies]
 proptest = "1"
-tempfile = "3"
 
 # Build speed over binary size (Royal, 2026-10-18; docs/perf/build-test-speed-2026-10.md):
 # no LTO and 16 codegen units cut a cold purser build from 88 s to 21 s.
