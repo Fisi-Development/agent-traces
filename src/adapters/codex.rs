@@ -3,7 +3,7 @@ use crate::{
     context::Context,
     model::{Event, Session},
     storage::{jsonl, sqlite as db},
-    util::{one_line, opt_s, parse_ts, python_json, s},
+    util::{one_line, opt_s, parse_ts, python_json, s, truth},
 };
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -102,9 +102,9 @@ impl Codex {
                 }
             }
             Ok(rows.iter().map(|r| {
-                let parent=parents.get(s(r,"id")).cloned().unwrap_or(Value::Null);let src=s(r,"source");let sub=db::truth(&parent)||(!r["thread_source"].is_null()&&!matches!(s(r,"thread_source"),""|"user"))||src.contains("subagent");
-                let mut name=r["name"].clone();if !db::truth(&name)&&sub&&db::truth(&r["agent_nickname"]) {name=json!(format!("{} ({})",s(r,"agent_nickname"),if s(r,"agent_role").is_empty(){"subagent"}else{s(r,"agent_role")}));}
-                json!({"harness":"codex","home":ctx.tilde(home),"id":r["id"],"parent":parent,"kind":if sub{"subagent"}else if src=="exec"{"worker"}else{"main"},"cwd":r["cwd"],"branch":r["git_branch"],"title":if db::truth(&name){name}else{Value::Null},"first_prompt":if r.get("first_user_message").is_some(){json!(s(r,"first_user_message").chars().take(600).collect::<String>())}else{Value::Null},"started":db::stamp(&r["created_at"]),"updated":db::stamp(&r["updated_at"]),"model":r["model"],"path":r["rollout_path"],"archived":db::truth(&r["archived"]),"originator":r["originator"],"nickname":r["agent_nickname"]})
+                let parent=parents.get(s(r,"id")).cloned().unwrap_or(Value::Null);let src=s(r,"source");let sub=truth(&parent)||(!r["thread_source"].is_null()&&!matches!(s(r,"thread_source"),""|"user"))||src.contains("subagent");
+                let mut name=r["name"].clone();if !truth(&name)&&sub&&truth(&r["agent_nickname"]) {name=json!(format!("{} ({})",s(r,"agent_nickname"),if s(r,"agent_role").is_empty(){"subagent"}else{s(r,"agent_role")}));}
+                json!({"harness":"codex","home":ctx.tilde(home),"id":r["id"],"parent":parent,"kind":if sub{"subagent"}else if src=="exec"{"worker"}else{"main"},"cwd":r["cwd"],"branch":r["git_branch"],"title":if truth(&name){name}else{Value::Null},"first_prompt":if r.get("first_user_message").is_some(){json!(s(r,"first_user_message").chars().take(600).collect::<String>())}else{Value::Null},"started":db::stamp(&r["created_at"]),"updated":db::stamp(&r["updated_at"]),"model":r["model"],"path":r["rollout_path"],"archived":truth(&r["archived"]),"originator":r["originator"],"nickname":r["agent_nickname"]})
             }).zip(rows.iter()).map(|(mut row,r):(Value,_)|{for (key,value) in crate::launch::fields(s(r,"first_user_message")){row[key]=value;}row}).collect())
         })();
         match result {
@@ -144,12 +144,12 @@ impl Codex {
             .unwrap_or(Value::Null);
         // Persona subagents name the parent at the top; spawned threads only
         // under `source.subagent.thread_spawn` (as `children` reads them).
-        let parent = if db::truth(&meta["parent_thread_id"]) {
+        let parent = if truth(&meta["parent_thread_id"]) {
             meta["parent_thread_id"].clone()
         } else {
             meta["source"]["subagent"]["thread_spawn"]["parent_thread_id"].clone()
         };
-        json!({"harness":"codex","home":ctx.tilde(home),"id":if db::truth(&meta["id"]){meta["id"].clone()}else{json!(fallback)},"parent":parent,"kind":"unindexed","cwd":meta["cwd"],"title":null,"first_prompt":null,"started":meta["timestamp"],"updated":updated,"model":null,"path":path.to_string_lossy(),"originator":meta["originator"]})
+        json!({"harness":"codex","home":ctx.tilde(home),"id":if truth(&meta["id"]){meta["id"].clone()}else{json!(fallback)},"parent":parent,"kind":"unindexed","cwd":meta["cwd"],"title":null,"first_prompt":null,"started":meta["timestamp"],"updated":updated,"model":null,"path":path.to_string_lossy(),"originator":meta["originator"]})
     }
     /// Every rollout under a home's `sessions/` (by day) and
     /// `archived_sessions/`, one file per transcript: a `.jsonl.zst` only
@@ -329,8 +329,7 @@ impl StoreAdapter for Codex {
         }
         if !subagents {
             out.retain(|r| {
-                s(r, "kind") != "subagent"
-                    && !(s(r, "kind") == "unindexed" && db::truth(&r["parent"]))
+                s(r, "kind") != "subagent" && !(s(r, "kind") == "unindexed" && truth(&r["parent"]))
             });
         }
         Ok(one_row_per_transcript(ctx, out))
@@ -549,7 +548,7 @@ pub(crate) fn codex_event(rec: &Value) -> Option<Event> {
                             .join("\n")
                     );
                 }
-                let text = if !db::truth(&output) {
+                let text = if !truth(&output) {
                     String::new()
                 } else {
                     output
@@ -583,7 +582,7 @@ pub(crate) fn codex_event(rec: &Value) -> Option<Event> {
                 Some(e)
             }
             "error" | "stream_error" => {
-                let text = if db::truth(&p["message"]) {
+                let text = if truth(&p["message"]) {
                     s(p, "message").to_owned()
                 } else {
                     python_json(p)

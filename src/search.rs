@@ -1,6 +1,7 @@
 //! Python-reference search ranking, with an in-process streaming candidate scan.
 pub use crate::util::event_text;
 use crate::{
+    adapters::opencode::OpenCode,
     context::Context,
     model::{Event, Session},
     util::{label, one_line, parse_ts, s},
@@ -220,7 +221,9 @@ fn sql_candidates(
         }
         return Ok(ids);
     }
-    let path = ctx.data_home().join("opencode").join("opencode.db");
+    // The adapter owns the database path; a copy here drifted once already
+    // (an empty XDG_DATA_HOME resolved to a relative opencode/opencode.db).
+    let path = OpenCode::path(ctx);
     if !path.exists() {
         return Ok(HashSet::new());
     }

@@ -122,16 +122,8 @@ pub fn table_exists(con: &Connection, name: &str) -> Result<bool> {
         |r| r.get(0),
     )?)
 }
-pub fn truth(v: &Value) -> bool {
-    match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::String(s) => !s.is_empty(),
-        Value::Number(n) => n.as_f64() != Some(0.),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(o) => !o.is_empty(),
-    }
-}
+/// The previous public path for the helper; `crate::util::truth` holds the one implementation.
+pub use crate::util::truth;
 pub fn or(a: &Value, b: &Value) -> Value {
     if truth(a) { a.clone() } else { b.clone() }
 }

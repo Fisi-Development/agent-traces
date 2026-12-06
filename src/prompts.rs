@@ -2,8 +2,7 @@ use crate::{
     adapters::t3::T3,
     context::Context,
     core::{self, Filters},
-    storage::sqlite::truth,
-    util::{parse_ts, redact, s},
+    util::{parse_ts, redact, s, truth},
 };
 use anyhow::Result;
 use serde_json::{Value, json};

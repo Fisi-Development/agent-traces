@@ -3,7 +3,7 @@ use crate::{
     context::Context,
     model::{Event, Session},
     storage::jsonl::{records, tail_lines},
-    util::{iso, one_line, opt_s, parse_ts, s},
+    util::{iso, one_line, opt_s, parse_ts, s, truth},
 };
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -57,7 +57,7 @@ pub fn classify_claude_text(text: &str, rec: &Value) -> (String, String) {
     if t.is_empty() {
         return ("notice".into(), one_line(text, 200));
     }
-    if truthy(&rec["isCompactSummary"])
+    if truth(&rec["isCompactSummary"])
         || t.starts_with("This session is being continued from a previous")
     {
         return ("system".into(), format!("[compaction summary] {t}"));
@@ -107,21 +107,11 @@ pub fn classify_claude_text(text: &str, rec: &Value) -> (String, String) {
     .iter()
     .any(|p| t.starts_with(p))
         || s(rec, "promptSource") == "system"
-        || truthy(&rec["isMeta"])
+        || truth(&rec["isMeta"])
     {
         return ("notice".into(), t.into());
     }
     ("prompt".into(), t.into())
-}
-pub(crate) fn truthy(v: &Value) -> bool {
-    match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(o) => !o.is_empty(),
-        Value::Number(n) => n.as_f64() != Some(0.),
-    }
 }
 pub(crate) fn body(v: &Value) -> String {
     if let Some(s) = v.as_str() {
@@ -132,7 +122,7 @@ pub(crate) fn body(v: &Value) -> String {
             .map(|b| s(b, "text"))
             .collect::<Vec<_>>()
             .join("\n")
-    } else if !truthy(v) {
+    } else if !truth(v) {
         String::new()
     } else {
         crate::util::python_json(v)
@@ -225,19 +215,19 @@ fn extract(ctx: &Context, path: &Path) -> Value {
     let mut m = json!({"cwd":null,"branch":null,"title":null,"first_prompt":null,"started":null,"updated":null,"model":null,"entrypoint":null});
     let (mut ai, mut custom) = (Value::Null, Value::Null);
     for (i, r) in records(ctx, path, 0, None) {
-        if !truthy(&m["cwd"]) && truthy(&r["cwd"]) {
+        if !truth(&m["cwd"]) && truth(&r["cwd"]) {
             m["cwd"] = r["cwd"].clone();
             m["branch"] = r["gitBranch"].clone();
             m["entrypoint"] = r["entrypoint"].clone();
         }
-        if !truthy(&m["started"]) && truthy(&r["timestamp"]) {
+        if !truth(&m["started"]) && truth(&r["timestamp"]) {
             m["started"] = r["timestamp"].clone();
         }
         match s(&r, "type") {
             "ai-title" => ai = r["aiTitle"].clone(),
             "custom-title" => custom = r["customTitle"].clone(),
-            "assistant" if !truthy(&m["model"]) => m["model"] = r["message"]["model"].clone(),
-            "user" if !truthy(&m["first_prompt"]) => {
+            "assistant" if !truth(&m["model"]) => m["model"] = r["message"]["model"].clone(),
+            "user" if !truth(&m["first_prompt"]) => {
                 let c = &r["message"]["content"];
                 let text = if let Some(a) = c.as_array() {
                     a.iter()
@@ -261,26 +251,26 @@ fn extract(ctx: &Context, path: &Path) -> Value {
             _ => {}
         }
         if i > 400
-            || (truthy(&m["cwd"])
-                && truthy(&m["first_prompt"])
-                && truthy(&m["model"])
-                && (truthy(&ai) || truthy(&custom)))
+            || (truth(&m["cwd"])
+                && truth(&m["first_prompt"])
+                && truth(&m["model"])
+                && (truth(&ai) || truth(&custom)))
         {
             break;
         }
     }
     for r in tail_lines(ctx, path, 262144) {
-        if truthy(&r["timestamp"]) {
+        if truth(&r["timestamp"]) {
             m["updated"] = r["timestamp"].clone();
         }
         if s(&r, "type") == "custom-title" {
             custom = r["customTitle"].clone();
-        } else if s(&r, "type") == "ai-title" && !truthy(&ai) {
+        } else if s(&r, "type") == "ai-title" && !truth(&ai) {
             ai = r["aiTitle"].clone();
         }
     }
-    m["title"] = if truthy(&custom) { custom } else { ai };
-    if !truthy(&m["updated"]) {
+    m["title"] = if truth(&custom) { custom } else { ai };
+    if !truth(&m["updated"]) {
         m["updated"] = json!(mtime(path).map(iso));
     }
     m
@@ -647,7 +637,7 @@ pub(crate) fn record_events(r: &Value) -> Vec<Event> {
                                 body(content)
                             };
                             let mut e = Event::new("result", text, ts);
-                            e.error = truthy(&b["is_error"]);
+                            e.error = truth(&b["is_error"]);
                             e.tool_use_id = opt_s(b, "tool_use_id");
                             if a.iter().filter(|b| s(b, "type") == "tool_result").count() == 1 {
                                 e.git = r["toolUseResult"].get("gitOperation").cloned();
@@ -690,8 +680,8 @@ pub(crate) fn record_events(r: &Value) -> Vec<Event> {
                     }
                 }
             }
-            if truthy(&r["isApiErrorMessage"]) || truthy(&r["error"]) {
-                let err = if truthy(&r["error"]) {
+            if truth(&r["isApiErrorMessage"]) || truth(&r["error"]) {
+                let err = if truth(&r["error"]) {
                     r["error"].clone()
                 } else {
                     json!("")

@@ -8,6 +8,17 @@ pub fn s<'a>(v: &'a Value, key: &str) -> &'a str {
 pub fn opt_s(v: &Value, key: &str) -> Option<String> {
     v.get(key).and_then(Value::as_str).map(str::to_owned)
 }
+/// Python truthiness for a parsed JSON value, the rule the stores' field checks follow.
+pub fn truth(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        Value::Number(n) => n.as_f64() != Some(0.),
+    }
+}
 pub fn parse_ts(v: &Value) -> Option<DateTime<Utc>> {
     if v.is_null() {
         return None;
@@ -235,6 +246,30 @@ mod tests {
     fn epoch_milliseconds_round_to_python_microseconds() {
         let d = parse_ts(&serde_json::json!(1790330400172_i64)).unwrap();
         assert_eq!(d.timestamp_subsec_micros(), 172000);
+    }
+    #[test]
+    fn truth_follows_python_truthiness() {
+        for v in [
+            serde_json::json!(null),
+            serde_json::json!(false),
+            serde_json::json!(""),
+            serde_json::json!([]),
+            serde_json::json!({}),
+            serde_json::json!(0),
+            serde_json::json!(0.0),
+        ] {
+            assert!(!truth(&v), "{v} should be false");
+        }
+        for v in [
+            serde_json::json!(true),
+            serde_json::json!("x"),
+            serde_json::json!([0]),
+            serde_json::json!({"a": null}),
+            serde_json::json!(1),
+            serde_json::json!(-0.5),
+        ] {
+            assert!(truth(&v), "{v} should be true");
+        }
     }
 }
 

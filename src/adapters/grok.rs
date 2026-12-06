@@ -1,12 +1,12 @@
 use crate::{
     adapters::{
         StoreAdapter,
-        claude::{body, entries, mtime, strip_reminders, truthy},
+        claude::{body, entries, mtime, strip_reminders},
     },
     context::Context,
     model::{Event, Session},
     storage::jsonl::records,
-    util::{iso, opt_s, parse_ts, s},
+    util::{iso, opt_s, parse_ts, s, truth},
 };
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -75,12 +75,12 @@ fn row(ctx: &Context, dir: &Path) -> Value {
     let history = dir.join("chat_history.jsonl");
     let mt = json!(mtime(&history).map(iso));
     let mut first = Value::Null;
-    let title = if truthy(&v["generated_title"]) {
+    let title = if truth(&v["generated_title"]) {
         v["generated_title"].clone()
     } else {
         v["session_summary"].clone()
     };
-    if !truthy(&title) {
+    if !truth(&title) {
         for (i, r) in records(ctx, &history, 0, None) {
             if s(&r, "type") == "user" && !r["prompt_index"].is_null() {
                 let t = grok_user_text(&r["content"]);
@@ -99,10 +99,10 @@ fn row(ctx: &Context, dir: &Path) -> Value {
         .and_then(Path::file_name)
         .unwrap_or_default()
         .to_string_lossy();
-    json!({"harness":"grok","home":ctx.tilde(&ctx.home.join(".grok")),"id":dir.file_name().unwrap_or_default().to_string_lossy(),"parent":null,"kind":"main","cwd":if truthy(&v["info"]["cwd"]){v["info"]["cwd"].clone()}else{json!(percent_encoding::percent_decode_str(&fallback_cwd).decode_utf8_lossy())},"branch":v["head_branch"],"title":title,"first_prompt":first,"started":if truthy(&v["created_at"]){v["created_at"].clone()}else{mt.clone()},"updated":if truthy(&v["last_active_at"]){v["last_active_at"].clone()}else if truthy(&v["updated_at"]){v["updated_at"].clone()}else{mt},"model":v["current_model_id"],"path":history.to_string_lossy(),"originator":if s(&v,"request_id").starts_with("t3-"){Some("t3")}else{None}})
+    json!({"harness":"grok","home":ctx.tilde(&ctx.home.join(".grok")),"id":dir.file_name().unwrap_or_default().to_string_lossy(),"parent":null,"kind":"main","cwd":if truth(&v["info"]["cwd"]){v["info"]["cwd"].clone()}else{json!(percent_encoding::percent_decode_str(&fallback_cwd).decode_utf8_lossy())},"branch":v["head_branch"],"title":title,"first_prompt":first,"started":if truth(&v["created_at"]){v["created_at"].clone()}else{mt.clone()},"updated":if truth(&v["last_active_at"]){v["last_active_at"].clone()}else if truth(&v["updated_at"]){v["updated_at"].clone()}else{mt},"model":v["current_model_id"],"path":history.to_string_lossy(),"originator":if s(&v,"request_id").starts_with("t3-"){Some("t3")}else{None}})
 }
 pub(crate) fn event_records(r: &Value) -> Vec<Event> {
-    let ts = parse_ts(if truthy(&r["timestamp"]) {
+    let ts = parse_ts(if truth(&r["timestamp"]) {
         &r["timestamp"]
     } else {
         &r["created_at"]
@@ -203,7 +203,7 @@ impl StoreAdapter for Grok {
                 if s(&r, "type") == "user"
                     && (r["prompt_index"].is_null() || grok_user_text(&r["content"]).is_empty())
                 {
-                    let ts = parse_ts(if truthy(&r["timestamp"]) {
+                    let ts = parse_ts(if truth(&r["timestamp"]) {
                         &r["timestamp"]
                     } else {
                         &r["created_at"]

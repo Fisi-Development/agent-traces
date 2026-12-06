@@ -84,7 +84,7 @@ pub fn extract(ctx: &Context, row: &Session, t3_thread: Value) -> (Value, Vec<Va
         }
         for message in messages {
             // Only the token, time and model fields are read; message text never leaves SQLite.
-            if !sqlite::truth(&message["valid"]) {
+            if !truth(&message["valid"]) {
                 ctx.diagnostic(
                     "malformed_record",
                     Some("opencode"),

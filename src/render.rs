@@ -7,16 +7,6 @@ use anyhow::Result;
 use regex::Regex;
 use serde_json::Value;
 use std::{collections::BTreeSet, path::Path, sync::LazyLock};
-fn truth(v: &Value) -> bool {
-    match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(o) => !o.is_empty(),
-        Value::Number(n) => n.as_f64() != Some(0.),
-    }
-}
 fn py_str(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),

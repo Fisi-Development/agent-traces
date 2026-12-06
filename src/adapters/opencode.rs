@@ -3,7 +3,7 @@ use crate::{
     context::Context,
     model::{Event, Session},
     storage::sqlite as db,
-    util::{opt_s, parse_ts, s},
+    util::{opt_s, parse_ts, s, truth},
 };
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -54,7 +54,7 @@ impl OpenCode {
         };
         ctx.cover("opencode", Some(&path), "sessions", "read", None);
         Ok(rows.iter().map(|r| {let model:Value=serde_json::from_str(s(r,"model")).unwrap_or(Value::Null);
-            json!({"harness":"opencode","home":ctx.tilde(path.parent().unwrap()),"id":r["id"],"parent":r["parent_id"],"kind":if db::truth(&r["parent_id"]){"subagent"}else{"main"},"cwd":r["directory"],"branch":null,"title":r["title"],"first_prompt":null,"started":db::stamp(&r["time_created"]),"updated":db::stamp(&r["time_updated"]),"model":model["id"],"path":format!("{}#session={}",ctx.tilde(&path),s(r,"id")),"archived":db::truth(&r["time_archived"])})
+            json!({"harness":"opencode","home":ctx.tilde(path.parent().unwrap()),"id":r["id"],"parent":r["parent_id"],"kind":if truth(&r["parent_id"]){"subagent"}else{"main"},"cwd":r["directory"],"branch":null,"title":r["title"],"first_prompt":null,"started":db::stamp(&r["time_created"]),"updated":db::stamp(&r["time_updated"]),"model":model["id"],"path":format!("{}#session={}",ctx.tilde(&path),s(r,"id")),"archived":truth(&r["time_archived"])})
         }).collect())
     }
 }
@@ -167,7 +167,7 @@ impl StoreAdapter for OpenCode {
                                             .join("\n")
                                     );
                                 }
-                                if db::truth(&body) || db::truth(&state["error"]) {
+                                if truth(&body) || truth(&state["error"]) {
                                     let body = db::or(&body, &state["error"]);
                                     let text = body
                                         .as_str()
@@ -176,7 +176,7 @@ impl StoreAdapter for OpenCode {
                                     let mut e = Event::new("result", text, ts);
                                     e.tool_use_id = opt_s(b, "id");
                                     e.error =
-                                        s(state, "status") == "error" || db::truth(&state["error"]);
+                                        s(state, "status") == "error" || truth(&state["error"]);
                                     out.push(e);
                                 }
                             }

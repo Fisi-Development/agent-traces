@@ -3,7 +3,7 @@ use crate::{
     context::Context,
     model::{Event, Session},
     storage::sqlite as db,
-    util::{one_line, parse_ts, s},
+    util::{one_line, parse_ts, s, truth},
 };
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -407,7 +407,7 @@ impl T3 {
             let inst=db::or(&r["provider_instance_id"],&sel["instanceId"]);
             let driver=db::or(&settings["providerInstances"][inst.as_str().unwrap_or("")]["driver"],&db::or(&r["provider_name"],&inst));
             let driver=driver.as_str().unwrap_or("");let provider=match driver{"claudeAgent"=>"claude",v=>v};
-            json!({"harness":"t3","home":ctx.tilde(path.parent().unwrap()),"id":r["thread_id"],"parent":null,"kind":"main","cwd":db::or(&r["worktree_path"],&r["workspace_root"]),"branch":r["branch"],"title":r["title"],"first_prompt":null,"started":r["created_at"],"updated":db::or(&r["latest_user_message_at"],&r["updated_at"]),"model":sel["model"],"path":format!("{}#thread={}",ctx.tilde(&path),s(r,"thread_id")),"provider_instance":inst,"provider":if provider.is_empty(){Value::Null}else{json!(provider)},"provider_id":provider_id(driver,s(r,"resume_cursor_json"),s(r,"thread_id")),"status":r["status"],"archived":db::truth(&r["archived_at"])})
+            json!({"harness":"t3","home":ctx.tilde(path.parent().unwrap()),"id":r["thread_id"],"parent":null,"kind":"main","cwd":db::or(&r["worktree_path"],&r["workspace_root"]),"branch":r["branch"],"title":r["title"],"first_prompt":null,"started":r["created_at"],"updated":db::or(&r["latest_user_message_at"],&r["updated_at"]),"model":sel["model"],"path":format!("{}#thread={}",ctx.tilde(&path),s(r,"thread_id")),"provider_instance":inst,"provider":if provider.is_empty(){Value::Null}else{json!(provider)},"provider_id":provider_id(driver,s(r,"resume_cursor_json"),s(r,"thread_id")),"status":r["status"],"archived":truth(&r["archived_at"])})
         }).collect())
     }
 }
@@ -417,7 +417,7 @@ impl T3 {
 /// needs the T3 row to link that provider row. gather's own recheck after
 /// `merge_t3` drops the T3 rows that linked to nothing in the window.
 fn keep_since(row: &Session, since: DateTime<Utc>) -> bool {
-    parse_ts(&row["updated"]).is_some_and(|t| t >= since) || db::truth(&row["provider_id"])
+    parse_ts(&row["updated"]).is_some_and(|t| t >= since) || truth(&row["provider_id"])
 }
 pub fn provider_id(driver: &str, cursor: &str, thread: &str) -> Value {
     let cur: Value = serde_json::from_str(cursor).unwrap_or(Value::Null);
@@ -434,7 +434,7 @@ pub fn provider_id(driver: &str, cursor: &str, thread: &str) -> Value {
         ]
         .into_iter()
         .map(|k| cur[k].clone())
-        .find(|v| db::truth(v) && v.as_str() != Some(thread))
+        .find(|v| truth(v) && v.as_str() != Some(thread))
         .unwrap_or(Value::Null),
     }
 }
@@ -525,7 +525,7 @@ impl StoreAdapter for T3 {
                 &[json!(format!("%{id}%"))],
             )?
             .into_iter()
-            .filter(|r| db::truth(&r["provider_id"]) && s(r, "provider_id").starts_with(id)),
+            .filter(|r| truth(&r["provider_id"]) && s(r, "provider_id").starts_with(id)),
         );
         let mut seen = HashSet::new();
         rows.retain(|r| seen.insert(s(r, "id").to_owned()));
