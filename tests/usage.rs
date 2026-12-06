@@ -794,7 +794,8 @@ fn antigravity_usage_sums_planner_responses_into_calls() {
     assert_eq!(session["id"], ANTIGRAVITY);
     assert_eq!(session["harness"], "antigravity");
     assert_eq!(session["model"], "gemini-fixture");
-    assert_eq!(session["path"], transcript.to_string_lossy().as_ref());
+    // Compare as paths: the fixture joins with `/`, Windows prints `\`.
+    assert_eq!(Path::new(session["path"].as_str().unwrap()), transcript);
     assert_eq!(session["calls"], 3);
     assert_eq!(session["wall_s"], 30);
     for (key, expected) in [
