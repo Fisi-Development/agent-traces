@@ -8,7 +8,10 @@ use crate::{
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
-use std::{collections::HashSet, path::PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 enum MessageScope {
     Transcript,
@@ -59,18 +62,24 @@ impl T3 {
         } else {
             MessageScope::Prompts
         };
-        Ok(Self::message_events(&con, row, v2, scope)?
+        Ok(Self::message_events(ctx, &con, row, v2, scope)?
             .into_iter()
             .map(|(_, event)| event)
             .collect())
     }
 
     fn message_events(
+        ctx: &Context,
         con: &rusqlite::Connection,
         row: &Session,
         v2: bool,
         scope: MessageScope,
     ) -> Result<Vec<(String, Event)>> {
+        let path = if v2 {
+            Self::path_v2(ctx)
+        } else {
+            Self::path(ctx)
+        };
         let query = if v2 {
             "select role,created_at,payload_json from orchestration_v2_projection_messages where thread_id=?"
         } else {
@@ -90,11 +99,13 @@ impl T3 {
                 let user = s(&m, "role") == "user";
                 let prompt = user && !matches!(scope, MessageScope::Transcript);
                 let payload: Value = if v2 {
-                    let parsed = serde_json::from_str(s(&m, "payload_json"));
+                    let raw = s(&m, "payload_json");
+                    // A prompt the caller asked for must fail loudly when it is
+                    // unreadable; a transcript row only reports and carries on.
                     if prompt {
-                        parsed?
+                        serde_json::from_str(raw)?
                     } else {
-                        parsed.unwrap_or(Value::Null)
+                        Self::payload(ctx, &path, s(row, "id"), "payload_json", raw)
                     }
                 } else {
                     Value::Null
@@ -284,6 +295,30 @@ impl T3 {
             Ok(None)
         }
     }
+    /// Parse one T3 payload column.
+    ///
+    /// An empty column means the field was never written, which is normal, so it
+    /// stays a silent null. Non-empty JSON that does not parse is reported as a
+    /// `malformed_record` naming the thread, then reads as null. Use this rather
+    /// than `serde_json::from_str(..).unwrap_or(Value::Null)`, which drops the
+    /// branch, worktree, model or tool call a row carried with no diagnostic.
+    fn payload(ctx: &Context, path: &Path, thread: &str, key: &str, raw: &str) -> Value {
+        if raw.trim().is_empty() {
+            return Value::Null;
+        }
+        match serde_json::from_str(raw) {
+            Ok(value) => value,
+            Err(error) => {
+                ctx.malformed_row(
+                    Some("t3"),
+                    path,
+                    &format!("{thread}:{key}"),
+                    format!("thread {thread} {key}: {error}"),
+                );
+                Value::Null
+            }
+        }
+    }
     fn query_v2(ctx: &Context, con: &rusqlite::Connection) -> Result<Vec<Session>> {
         let path = Self::path_v2(ctx);
         let rows = db::query(con, "
@@ -311,8 +346,9 @@ impl T3 {
             .inspect_err(|e| db::report(ctx, "t3", &path, e))?;
         ctx.cover("t3", Some(&path), "sessions", "read", None);
         Ok(rows.iter().map(|r| {
-            let payload: Value = serde_json::from_str(s(r, "payload_json")).unwrap_or(Value::Null);
-            let provider_payload: Value = serde_json::from_str(s(r, "provider_payload")).unwrap_or(Value::Null);
+            let thread = s(r, "thread_id");
+            let payload = Self::payload(ctx, &path, thread, "payload_json", s(r, "payload_json"));
+            let provider_payload = Self::payload(ctx, &path, thread, "provider_payload", s(r, "provider_payload"));
             let driver = match s(r, "driver") { "claudeAgent" => "claude", v => v };
             json!({"harness":"t3", "home":ctx.tilde(path.parent().unwrap()),
                 "id":r["thread_id"], "parent":null, "kind":"main",
@@ -346,15 +382,20 @@ impl T3 {
         let path = Self::path_v2(ctx);
         let con = db::open(ctx, "t3", &path)?;
         let result = (|| -> Result<Vec<(String, Event)>> {
-            let mut events = Self::message_events(&con, row, true, MessageScope::Transcript)?;
+            let mut events = Self::message_events(ctx, &con, row, true, MessageScope::Transcript)?;
             let items = db::query(
                 &con,
                 "select type,status,updated_at,payload_json from orchestration_v2_projection_turn_items where thread_id=? and (type='error' or (type in ('command_execution','dynamic_tool','file_change','file_search','web_search') and status in ('completed','failed')))",
                 &[row["id"].clone()],
             )?;
             for item in items {
-                let data: Value =
-                    serde_json::from_str(s(&item, "payload_json")).unwrap_or(Value::Null);
+                let data = Self::payload(
+                    ctx,
+                    &path,
+                    s(row, "id"),
+                    "payload_json",
+                    s(&item, "payload_json"),
+                );
                 let time = db::or(&data["completedAt"], &item["updated_at"]);
                 let mut event = if s(&item, "type") == "error" {
                     Event::new(
@@ -403,11 +444,12 @@ impl T3 {
         ctx.cover("t3", Some(&path), "sessions", "read", None);
         let settings = ctx.t3_settings();
         Ok(rows.iter().map(|r|{
-            let sel:Value=serde_json::from_str(s(r,"model_selection_json")).unwrap_or(Value::Null);
+            let thread=s(r,"thread_id");
+            let sel=Self::payload(ctx,&path,thread,"model_selection_json",s(r,"model_selection_json"));
             let inst=db::or(&r["provider_instance_id"],&sel["instanceId"]);
             let driver=db::or(&settings["providerInstances"][inst.as_str().unwrap_or("")]["driver"],&db::or(&r["provider_name"],&inst));
             let driver=driver.as_str().unwrap_or("");let provider=match driver{"claudeAgent"=>"claude",v=>v};
-            json!({"harness":"t3","home":ctx.tilde(path.parent().unwrap()),"id":r["thread_id"],"parent":null,"kind":"main","cwd":db::or(&r["worktree_path"],&r["workspace_root"]),"branch":r["branch"],"title":r["title"],"first_prompt":null,"started":r["created_at"],"updated":db::or(&r["latest_user_message_at"],&r["updated_at"]),"model":sel["model"],"path":format!("{}#thread={}",ctx.tilde(&path),s(r,"thread_id")),"provider_instance":inst,"provider":if provider.is_empty(){Value::Null}else{json!(provider)},"provider_id":provider_id(driver,s(r,"resume_cursor_json"),s(r,"thread_id")),"status":r["status"],"archived":truth(&r["archived_at"])})
+            json!({"harness":"t3","home":ctx.tilde(path.parent().unwrap()),"id":r["thread_id"],"parent":null,"kind":"main","cwd":db::or(&r["worktree_path"],&r["workspace_root"]),"branch":r["branch"],"title":r["title"],"first_prompt":null,"started":r["created_at"],"updated":db::or(&r["latest_user_message_at"],&r["updated_at"]),"model":sel["model"],"path":format!("{}#thread={}",ctx.tilde(&path),s(r,"thread_id")),"provider_instance":inst,"provider":if provider.is_empty(){Value::Null}else{json!(provider)},"provider_id":provider_id(ctx,&path,driver,s(r,"resume_cursor_json"),thread),"status":r["status"],"archived":truth(&r["archived_at"])})
         }).collect())
     }
 }
@@ -419,8 +461,8 @@ impl T3 {
 fn keep_since(row: &Session, since: DateTime<Utc>) -> bool {
     parse_ts(&row["updated"]).is_some_and(|t| t >= since) || truth(&row["provider_id"])
 }
-pub fn provider_id(driver: &str, cursor: &str, thread: &str) -> Value {
-    let cur: Value = serde_json::from_str(cursor).unwrap_or(Value::Null);
+pub fn provider_id(ctx: &Context, path: &Path, driver: &str, cursor: &str, thread: &str) -> Value {
+    let cur = T3::payload(ctx, path, thread, "resume_cursor_json", cursor);
     match driver {
         "claudeAgent" => cur["resume"].clone(),
         "codex" => cur["threadId"].clone(),
@@ -441,6 +483,12 @@ pub fn provider_id(driver: &str, cursor: &str, thread: &str) -> Value {
 impl StoreAdapter for T3 {
     fn name(&self) -> &'static str {
         "t3"
+    }
+    fn display_name(&self) -> &'static str {
+        "T3"
+    }
+    fn liveness(&self) -> bool {
+        true
     }
     fn homes(&self, ctx: &Context) -> Vec<PathBuf> {
         let p = Self::path(ctx);
@@ -545,7 +593,7 @@ impl StoreAdapter for T3 {
         let path = Self::path(ctx);
         let con = db::open(ctx, "t3", &path)?;
         let result = (|| -> Result<Vec<(String, Event)>> {
-            let mut events = Self::message_events(&con, row, false, MessageScope::Transcript)?;
+            let mut events = Self::message_events(ctx, &con, row, false, MessageScope::Transcript)?;
             let acts = db::query(
                 &con,
                 "select kind,summary,payload_json,created_at from projection_thread_activities where thread_id=? and kind in ('tool.completed','runtime.error','tool.denied','context-compaction','runtime.warning')",
@@ -555,8 +603,13 @@ impl StoreAdapter for T3 {
                 let kind = s(&a, "kind");
                 let ts = parse_ts(&a["created_at"]);
                 let mut e = if kind == "tool.completed" {
-                    let data: Value =
-                        serde_json::from_str(s(&a, "payload_json")).unwrap_or(Value::Null);
+                    let data = Self::payload(
+                        ctx,
+                        &path,
+                        s(row, "id"),
+                        "payload_json",
+                        s(&a, "payload_json"),
+                    );
                     let mut e = Event::new("tool", "", ts);
                     e.name = db::or(&data["data"]["toolName"], &a["summary"])
                         .as_str()
@@ -656,8 +709,12 @@ mod tests {
     use super::*;
     #[test]
     fn provider_identity_respects_driver_and_skips_thread() {
+        let ctx = Context::from_env();
+        let path = T3::path(&ctx);
         assert_eq!(
             provider_id(
+                &ctx,
+                &path,
                 "codex",
                 r#"{"threadId":"upstream","resume":"other"}"#,
                 "local"
@@ -666,13 +723,45 @@ mod tests {
         );
         assert_eq!(
             provider_id(
+                &ctx,
+                &path,
                 "grok",
                 r#"{"sessionId":"local","sessionID":"upstream"}"#,
                 "local"
             ),
             json!("upstream")
         );
-        assert!(provider_id("codex", "[]", "x").is_null());
+        assert!(provider_id(&ctx, &path, "codex", "[]", "x").is_null());
+    }
+    #[test]
+    fn payload_reports_malformed_json_and_leaves_empty_silent() {
+        let ctx = Context::from_env();
+        let path = Path::new("statev2.sqlite");
+        let parsed = T3::payload(
+            &ctx,
+            path,
+            "thread-ok",
+            "payload_json",
+            r#"{"branch":"feat"}"#,
+        );
+        assert_eq!(parsed["branch"], "feat");
+        assert!(T3::payload(&ctx, path, "thread-empty", "payload_json", "").is_null());
+        assert!(
+            ctx.diagnostics.borrow().is_empty(),
+            "empty is not malformed"
+        );
+        assert!(T3::payload(&ctx, path, "thread-bad", "payload_json", "{oops").is_null());
+        T3::payload(&ctx, path, "thread-bad", "payload_json", "{oops");
+        T3::payload(&ctx, path, "thread-worse", "payload_json", "nope");
+        let diagnostics = ctx.diagnostics.borrow();
+        assert_eq!(diagnostics.len(), 2, "one report per bad row");
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| d.code == "malformed_record" && d.harness.as_deref() == Some("t3"))
+        );
+        assert!(diagnostics[0].message.contains("thread-bad"));
+        assert!(diagnostics[1].message.contains("thread-worse"));
     }
 }
 

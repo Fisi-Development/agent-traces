@@ -251,6 +251,9 @@ impl StoreAdapter for Codex {
     fn name(&self) -> &'static str {
         "codex"
     }
+    fn display_name(&self) -> &'static str {
+        "Codex"
+    }
     fn homes(&self, ctx: &Context) -> Vec<PathBuf> {
         let mut candidates = Vec::new();
         if let Some(h) = std::env::var_os("CODEX_HOME").filter(|s| !s.is_empty()) {

@@ -40,8 +40,7 @@ impl Format {
 }
 #[derive(Args, Clone, Default)]
 struct Common {
-    /// Comma-separated: claude, codex, t3, opencode, grok, antigravity
-    #[arg(long)]
+    #[arg(long, help = core::harness_help())]
     harness: Option<String>,
     /// Keep sessions whose cwd contains DIR, case-insensitive; `.` means here and below
     #[arg(long, value_name = "DIR")]
@@ -81,7 +80,7 @@ impl Common {
 #[derive(Subcommand)]
 enum Command {
     Where,
-    /// Bring the find index up to date for every claude, codex, grok and antigravity session
+    /// Bring the find index up to date for every indexed session
     Index {
         #[command(flatten)]
         common: Common,
@@ -251,8 +250,7 @@ enum Command {
         since: Option<String>,
         #[arg(long)]
         until: Option<String>,
-        /// Comma-separated: claude, codex, opencode, grok (no ids only; a T3 thread's usage is its provider session's)
-        #[arg(long)]
+        #[arg(long, help = agent_traces::usage::harness_help())]
         harness: Option<String>,
         /// Keep calls whose dedupe_key repeats across the ids (for callers that dedupe across batches)
         #[arg(long)]
@@ -1121,7 +1119,7 @@ fn execute_with_writers(
                 .is_some_and(|h| h.split(',').any(|n| n.trim() == "t3"))
             {
                 bail!(
-                    "usage --harness t3: a T3 thread has no transcript of its own; its provider session (claude, codex or opencode) carries the usage"
+                    "usage --harness t3: a T3 thread has no transcript of its own; its provider session carries the usage"
                 );
             }
             if ids.is_empty() && since.is_none() {
@@ -1413,12 +1411,7 @@ fn execute_with_writers(
                     .to_string_lossy()
                     .into_owned()
             };
-            rows.sort_by_key(|r| {
-                ["claude", "codex", "grok", "t3", "opencode"]
-                    .iter()
-                    .position(|h| *h == s(r, "harness"))
-                    .unwrap_or(5)
-            });
+            rows.sort_by_key(|r| core::harness_rank(s(r, "harness")));
             // Keep a session when any transcript spelling of the path is on disk.
             let queries: Vec<Vec<String>> = commands::path_spellings(&needle)
                 .into_iter()

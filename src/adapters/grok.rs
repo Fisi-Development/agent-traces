@@ -156,6 +156,9 @@ impl StoreAdapter for Grok {
     fn name(&self) -> &'static str {
         "grok"
     }
+    fn display_name(&self) -> &'static str {
+        "Grok"
+    }
     fn homes(&self, ctx: &Context) -> Vec<PathBuf> {
         if ctx.home.join(".grok").join("sessions").is_dir() {
             vec![ctx.home.join(".grok")]

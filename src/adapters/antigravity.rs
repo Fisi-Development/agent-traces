@@ -309,6 +309,9 @@ impl StoreAdapter for Antigravity {
     fn name(&self) -> &'static str {
         "antigravity"
     }
+    fn display_name(&self) -> &'static str {
+        "Antigravity"
+    }
 
     fn homes(&self, ctx: &Context) -> Vec<PathBuf> {
         discover_homes(ctx)

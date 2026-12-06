@@ -12,6 +12,29 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
+/// Harnesses with no usage of their own: a T3 row is a thread, not a
+/// transcript, and Grok's transcript records no token counts. Every other
+/// registered adapter is read, so a new adapter is read without editing a list.
+pub const NO_USAGE: &[&str] = &["t3", "grok"];
+
+/// Harnesses `usage --harness` reads, in registry order.
+pub fn harnesses() -> Vec<&'static str> {
+    core::harnesses()
+        .into_iter()
+        .filter(|h| !NO_USAGE.contains(h))
+        .collect()
+}
+
+/// The `usage --harness` help: what usage reads, and the one it selects
+/// without usage data.
+pub fn harness_help() -> String {
+    format!(
+        "Comma-separated: {} (no ids only; a T3 thread's usage is its provider \
+         session's). Grok is selectable; its transcript records no usage",
+        harnesses().join(", ")
+    )
+}
+
 pub fn session(ctx: &Context, id: &str) -> Result<(Value, Vec<Value>)> {
     let row = core::pick_one(ctx, id, true)?;
     // pick_one may attach a T3 alias even for a provider query. Only expose it
@@ -190,9 +213,9 @@ pub fn extract(ctx: &Context, row: &Session, t3_thread: Value) -> (Value, Vec<Va
     }
     if !["claude", "codex"].contains(&harness) {
         out["note"] = json!(if harness == "t3" {
-            "provider transcript not found"
+            "provider transcript not found".to_owned()
         } else {
-            "usage is read for claude, codex, opencode and antigravity sessions only"
+            format!("usage is read for {} sessions only", and_list(&harnesses()))
         });
         return (out, call_rows);
     }

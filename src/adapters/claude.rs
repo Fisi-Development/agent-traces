@@ -409,6 +409,12 @@ impl StoreAdapter for Claude {
     fn name(&self) -> &'static str {
         "claude"
     }
+    fn display_name(&self) -> &'static str {
+        "Claude Code"
+    }
+    fn liveness(&self) -> bool {
+        true
+    }
     fn homes(&self, ctx: &Context) -> Vec<PathBuf> {
         let mut c = vec![];
         if let Some(p) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|s| !s.is_empty()) {

@@ -31,8 +31,14 @@ pub const FILE_NAME: &str = "find-index-v4.sqlite";
 const TAIL_BYTES: u64 = 4096;
 const DEFAULT_BUDGET_MS: u64 = 8000;
 /// Harnesses whose transcripts the index stores. OpenCode and T3 keep SQL
-/// stores with their own search paths.
+/// stores with their own search paths. `record_events` and `mode_for` below
+/// must cover every name here.
 const HARNESSES: [&str; 4] = ["claude", "codex", "grok", "antigravity"];
+
+/// Whether the index append-parses this harness's transcripts.
+pub fn indexes(harness: &str) -> bool {
+    HARNESSES.contains(&harness)
+}
 /// Roles the index stores: the roles of the `prompts` and `assistant` scopes.
 const INDEXED_ROLES: [&str; 3] = ["prompt", "command", "assistant"];
 
@@ -82,7 +88,7 @@ const ANTIGRAVITY_FULL_MODE: &str = "append-antigravity-full";
 fn mode_for(harness: &str, has_full_transcript: bool) -> &'static str {
     match harness {
         "antigravity" if has_full_transcript => ANTIGRAVITY_FULL_MODE,
-        "claude" | "codex" | "grok" | "antigravity" => "append",
+        _ if indexes(harness) => "append",
         _ => "full",
     }
 }
@@ -496,7 +502,7 @@ impl Index {
         drop(statement);
         let gone: Vec<String> = stored
             .into_iter()
-            .filter(|(_, harness)| HARNESSES.contains(&harness.as_str()))
+            .filter(|(_, harness)| indexes(harness))
             .filter(|(path, _)| missing(&ctx.expand(path)))
             .map(|(path, _)| path)
             .collect();
@@ -827,7 +833,7 @@ pub struct Stats {
     pub bytes: u64,
 }
 
-/// Refresh every claude, codex and grok transcript in `rows`, with no budget.
+/// Refresh every indexed transcript in `rows`, with no budget.
 pub fn build(ctx: &Context, rows: &[Session]) -> Result<Stats> {
     let started = Instant::now();
     let mut index = Index::open(ctx)?;
@@ -837,7 +843,7 @@ pub fn build(ctx: &Context, rows: &[Session]) -> Result<Stats> {
     let mut seen = HashSet::new();
     for row in rows {
         let harness = s(row, "harness");
-        if !HARNESSES.contains(&harness) {
+        if !indexes(harness) {
             continue;
         }
         let key = s(row, "path");

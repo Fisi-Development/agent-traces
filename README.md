@@ -167,7 +167,7 @@ timestamps, parent thread and child thread, but never the task payload.
 | `where` | Locate stores and describe coverage |
 | `ls` | List, filter, project, or count sessions by date, harness, cwd, and keyword |
 | `find QUERY` | Rank matching sessions with BM25 |
-| `index` | Bring the `find` index up to date for every Claude, Codex and Grok session, with no time budget |
+| `index` | Bring the `find` index up to date for every indexed session, with no time budget |
 | `t3 snapshot --json` | Read all undeleted local threads, latest run state and unique pending request kinds |
 | `t3 summary THREAD --json` | Read the latest user/assistant text for an exact full thread id, redacted and capped at 500 Unicode characters |
 | `t3 threads [filters] [--title TEXT] [--fields a,b.c]` | List or project thread metadata, filter titles, or group counts with `--count-by` |
@@ -179,7 +179,7 @@ timestamps, parent thread and child thread, but never the task payload.
 | `failures` | Rank errors and user corrections |
 | `prompts` | Export user-typed turns as redacted JSON Lines |
 | `show ID` | Render a transcript or selected turns |
-| `usage [ID...] [--json]` | Per-session token usage, API calls and wall time for Claude, Codex and OpenCode, including T3 provider transcripts; with no ids, every session active in `--since` |
+| `usage [ID...] [--json]` | Per-session token usage, API calls and wall time for Claude, Codex, OpenCode and Antigravity, including T3 provider transcripts; with no ids, every session active in `--since` |
 | `resolve ID` | Resolve full IDs and prefixes |
 | `tree ID` | List recorded child sessions |
 | `handoff ID` | Extract a handoff draft |
@@ -278,8 +278,8 @@ address`, which `show` and `resolve` take back; `--count` prints only the number
 including those past `--limit`. The summary line goes to stderr.
 
 From 0.3.0, `find` over the default `--in prompts` scope and `--in assistant`
-answers from a SQLite full-text index instead of reading every Claude, Codex and
-Grok transcript. The index holds one row per prompt, command and assistant event
+answers from a SQLite full-text index instead of reading every indexed
+transcript. The index holds one row per prompt, command and assistant event
 (lowercased, FTS5 trigram tokenizer, `find-index-v4.sqlite` in the cache
 directory, `~/.cache/agent-traces` unless `AGENT_TRACES_CACHE` says otherwise)
 and is this tool's own file, never a session store. Each `find` first checks the

@@ -241,7 +241,7 @@ pub fn envelope(ctx: &Context, command: &str, status: &str, result: Value) -> Va
         _ => "sessions",
     };
     let mut coverage:Vec<Value> = ctx.coverage.borrow().iter().map(|c| {
-        let unsupported = command == "live" && !["claude","t3"].contains(&c.harness.as_str());
+        let unsupported = command == "live" && !crate::core::has_liveness(&c.harness);
         json!({"harness":c.harness,"store_id":c.store_id,"capability":capability,
             "status":if unsupported && c.status != "absent" {"unsupported"} else {&c.status},
             "reason":if unsupported && c.status != "absent" {Some("Harness has no supported liveness evidence".to_owned())} else {c.reason.as_deref().map(redact)}})

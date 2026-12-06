@@ -7,6 +7,16 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 pub trait StoreAdapter {
     fn name(&self) -> &'static str;
+    /// The name as prose reads it (`OpenCode`), for help and messages.
+    fn display_name(&self) -> &'static str {
+        self.name()
+    }
+    /// Whether `platform::live` can tell that a session of this harness is
+    /// running. Claude has pid records and T3 has provider runtime rows; every
+    /// other adapter is reported as unsupported there.
+    fn liveness(&self) -> bool {
+        false
+    }
     fn homes(&self, ctx: &Context) -> Vec<std::path::PathBuf>;
     fn sessions(
         &self,

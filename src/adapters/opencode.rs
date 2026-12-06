@@ -62,6 +62,9 @@ impl StoreAdapter for OpenCode {
     fn name(&self) -> &'static str {
         "opencode"
     }
+    fn display_name(&self) -> &'static str {
+        "OpenCode"
+    }
     fn homes(&self, ctx: &Context) -> Vec<PathBuf> {
         let p = Self::path(ctx);
         if p.exists() {

@@ -1,7 +1,7 @@
 use crate::{
     context::Context,
     core,
-    util::{fmt_ts, label, one_line, parse_ts, redact, s},
+    util::{and_list, fmt_ts, label, one_line, parse_ts, redact, s},
 };
 use anyhow::{Context as _, Result};
 use chrono::{DateTime, TimeZone, Utc};
@@ -327,7 +327,10 @@ pub fn live(ctx: &Context) -> Result<LiveResult> {
             if mine { "  [THIS SESSION]" } else { "" }
         ));
     }
-    for h in ["codex", "opencode", "grok", "hermes"] {
+    let mut unsupported = core::harnesses_without_liveness();
+    // Hermes has no adapter yet, but still has an explicit coverage row.
+    unsupported.push("hermes");
+    for &h in &unsupported {
         ctx.cover(
             h,
             None,
@@ -346,7 +349,39 @@ pub fn live(ctx: &Context) -> Result<LiveResult> {
             observation["session"] = crate::contract::session(ctx, row);
         }
     }
-    Ok(LiveResult{found: observations.iter().any(|o|o["observed_status"]=="running"),observations,text,stderr:"claude: live pid in <config>/sessions/<pid>.json; t3: provider_session_runtime.status='running'. Codex, OpenCode, and Grok have no liveness record; use `ls --since 30m`.\n".into()})
+    Ok(LiveResult {
+        found: observations
+            .iter()
+            .any(|o| o["observed_status"] == "running"),
+        observations,
+        text,
+        stderr: format!(
+            "claude: live pid in <config>/sessions/<pid>.json; t3: provider_session_runtime.status='running'. {}.\n",
+            liveness_hint(&unsupported)
+        ),
+    })
+}
+/// The `live` hint for the harnesses in the unsupported coverage rows.
+fn liveness_hint(harnesses: &[&str]) -> String {
+    let unsupported = harnesses
+        .iter()
+        .map(|name| {
+            if *name == "hermes" {
+                "Hermes".to_owned()
+            } else {
+                core::display_name(name)
+            }
+        })
+        .collect::<Vec<_>>();
+    let verb = if unsupported.len() == 1 {
+        "has"
+    } else {
+        "have"
+    };
+    format!(
+        "{} {verb} no liveness record; use `ls --since 30m`",
+        and_list(&unsupported)
+    )
 }
 #[cfg(test)]
 mod tests {
@@ -373,5 +408,27 @@ mod tests {
         let p = native_process(std::process::id()).unwrap();
         assert!(p.alive);
         assert!(p.start_time.is_some());
+    }
+    #[test]
+    fn live_covers_every_registered_harness() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ctx = Context::from_env();
+        ctx.home = temp.path().into();
+        ctx.cache_dir = temp.path().join("cache");
+        let result = live(&ctx).unwrap();
+        let rows = ctx.coverage.borrow();
+        for adapter in core::adapters() {
+            let name = adapter.name();
+            let row = rows.iter().find(|row| row.harness == name).unwrap();
+            if !adapter.liveness() {
+                assert_eq!(row.status, "unsupported", "{name}");
+                assert!(result.stderr.contains(adapter.display_name()), "{name}");
+            }
+        }
+        assert!(
+            rows.iter()
+                .any(|row| row.harness == "hermes" && row.status == "unsupported")
+        );
+        assert!(result.stderr.contains("Antigravity") && result.stderr.contains("Hermes"));
     }
 }

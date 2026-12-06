@@ -146,6 +146,19 @@ impl Context {
             }
         }
     }
+    /// Report one bad row of a row store (SQLite, or any store with no byte
+    /// offsets). `malformed_record` deduplicates by offset, so key the offset on
+    /// the row instead of passing 0, which would report only the first bad row
+    /// of a store and hide the rest.
+    pub fn malformed_row(
+        &self,
+        harness: Option<&str>,
+        path: &Path,
+        row: &str,
+        message: impl Into<String>,
+    ) {
+        self.malformed_record(harness, path, row_offset(row), message);
+    }
     pub fn malformed_record(
         &self,
         harness: Option<&str>,
@@ -228,4 +241,12 @@ impl Context {
             })
             .unwrap_or_else(|_| path.to_string_lossy().into_owned())
     }
+}
+
+/// FNV-1a over a row key: a stable dedup offset for a store that has no byte
+/// offsets, distinct for every row of that store.
+fn row_offset(row: &str) -> u64 {
+    row.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+    })
 }

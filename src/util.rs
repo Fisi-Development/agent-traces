@@ -140,6 +140,15 @@ pub fn clip(text: &str, n: usize) -> String {
         )
     }
 }
+/// `a`, `b` and `c`: names as an English list.
+pub fn and_list<S: AsRef<str>>(names: &[S]) -> String {
+    let names = names.iter().map(AsRef::as_ref).collect::<Vec<&str>>();
+    match names.as_slice() {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
 pub fn label(row: &Session) -> String {
     for k in ["t3_title", "title"] {
         if !s(row, k).is_empty() {

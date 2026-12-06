@@ -421,7 +421,7 @@ pub fn prefilter_candidates_multi(
     let mut run = crate::index::Run::new(queries, scope);
     let file_groups: Vec<(String, Vec<String>)> = groups
         .iter()
-        .filter(|(h, _)| matches!(h.as_str(), "claude" | "codex" | "grok" | "antigravity"))
+        .filter(|(h, _)| crate::index::indexes(h))
         .map(|(h, rs)| {
             (
                 h.clone(),
@@ -432,7 +432,7 @@ pub fn prefilter_candidates_multi(
     run.prepare(ctx, &file_groups, queries);
     let mut memo = HashMap::new();
     for (h, rs) in groups {
-        if matches!(h.as_str(), "claude" | "codex" | "grok" | "antigravity") {
+        if crate::index::indexes(&h) {
             let mut missing = 0usize;
             for row in rs {
                 let p = s(&row, "path");

@@ -46,6 +46,50 @@ pub fn adapters() -> Vec<Box<dyn StoreAdapter>> {
         Box::new(crate::adapters::antigravity::Antigravity),
     ]
 }
+/// Adapter names in registry order. A command that lists, orders or counts
+/// harnesses reads this instead of naming them again, so a new adapter cannot
+/// fall out of one of those lists.
+pub fn harnesses() -> Vec<&'static str> {
+    adapters().iter().map(|a| a.name()).collect()
+}
+/// Harnesses `platform::live` reports as unsupported: every registered adapter
+/// whose `liveness` is false.
+pub fn harnesses_without_liveness() -> Vec<&'static str> {
+    adapters()
+        .iter()
+        .filter(|a| !a.liveness())
+        .map(|a| a.name())
+        .collect()
+}
+/// Whether `platform::live` has a probe for `name`.
+pub fn has_liveness(name: &str) -> bool {
+    adapters().iter().any(|a| a.name() == name && a.liveness())
+}
+/// The adapter's prose name for `name`, or `name` itself when no adapter has it.
+pub fn display_name(name: &str) -> String {
+    adapters()
+        .iter()
+        .find(|a| a.name() == name)
+        .map_or_else(|| name.to_owned(), |a| a.display_name().to_owned())
+}
+/// Historical display order for `touched`. New adapters follow in registry order.
+pub fn harness_rank(name: &str) -> usize {
+    match name {
+        "claude" => 0,
+        "codex" => 1,
+        "grok" => 2,
+        "t3" => 3,
+        "opencode" => 4,
+        _ => adapters()
+            .iter()
+            .position(|adapter| adapter.name() == name)
+            .map_or(usize::MAX, |rank| rank + 5),
+    }
+}
+/// The `--harness` help for a command that reads every adapter.
+pub fn harness_help() -> String {
+    format!("Comma-separated: {}", harnesses().join(", "))
+}
 pub fn adapter(name: &str) -> Result<Box<dyn StoreAdapter>> {
     adapters()
         .into_iter()

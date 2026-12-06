@@ -80,7 +80,7 @@ Surveyed 2026-09-23 on the author's machines; the counts and dates below come fr
 
 `find` over the `prompts` and `assistant` scopes reads `find-index-v4.sqlite` in
 the cache directory (`AGENT_TRACES_CACHE`, default `~/.cache/agent-traces`)
-instead of Claude, Codex and Grok transcripts. It is the tool's own file, safe to
+instead of every indexed transcript. It is the tool's own file, safe to
 delete. Table `files` records each transcript's path, harness, size, mtime in
 nanoseconds, the byte offset after its last complete line, the SHA-256 of the
 up to 4,096 bytes ending at that offset (`tail_hash`), a `mode`, and `issues`
