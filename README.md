@@ -2,8 +2,8 @@
 
 # agent-traces
 
-Read coding-agent sessions across Claude Code, Codex, T3 Code, OpenCode, and
-Grok Build with one native executable. SQLite is bundled. Running the executable
+Read coding-agent sessions across Claude Code, Codex, T3 Code, OpenCode, Grok and
+Antigravity with one native executable. SQLite is bundled. Running the executable
 does not require Python, ripgrep, Cargo, or a separately installed SQLite.
 
 All eleven commands are implemented. Windows unit, schema, and golden parity
