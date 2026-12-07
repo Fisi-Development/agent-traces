@@ -290,7 +290,10 @@ the rows of transcripts deleted from disk. A
 query spends at most 8 seconds refreshing files; any transcript still out of date
 after that is scanned raw in the same query, so the answer is the same and only
 slower. `--in tools`, `--in results`, `--in all` and `AGENT_TRACES_NO_INDEX=1`
-scan raw transcripts as before. T3 and OpenCode keep their own SQL prefilter.
+scan raw transcripts as before. T3 and OpenCode keep their own SQL prefilter,
+which reads only the threads or sessions the query's filters (`--since`, `--cwd`)
+kept, through each store's index on the thread or session id, so a narrow window
+costs its own rows rather than a read of the whole T3 or OpenCode database.
 If the index cannot be opened or written (a locked, corrupt or read-only cache),
 the query scans raw and reports an info diagnostic `index_unavailable`.
 The `searched:` footer ends with `index: N indexed, M refreshed now, K scanned

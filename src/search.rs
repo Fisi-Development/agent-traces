@@ -182,12 +182,21 @@ fn file_matches_multi_inner(
 }
 // Opening read-only participates in the existing WAL. Never issue journal_mode=WAL,
 // which would mutate a live database. SQLite read transactions remain short-lived.
+//
+// `within` names the ids (T3 thread ids, OpenCode session ids) the caller will keep.
+// Each query then reads only those ids' rows through the store's index on the id
+// column, so a narrow `--since` window costs its own rows, not a scan of every row
+// in a multi-GB store. `None` reads every row.
 fn sql_candidates(
     ctx: &Context,
     harness: &str,
     terms: &[String],
     roles: &[&str],
+    within: Option<&HashSet<String>>,
 ) -> Result<HashSet<String>> {
+    if within.is_some_and(HashSet::is_empty) {
+        return Ok(HashSet::new());
+    }
     if harness == "t3" {
         // T3 keeps v1 threads in state.sqlite and orchestrator v2 threads in
         // statev2.sqlite; a thread's transcript lives in one of them. Each
@@ -208,7 +217,7 @@ fn sql_candidates(
                 {
                     return Ok(HashSet::new());
                 }
-                t3_candidates(&con, v2, terms, roles)
+                t3_candidates(&con, v2, terms, roles, within)
             });
             match found {
                 Ok(found) => ids.extend(found),
@@ -242,9 +251,9 @@ fn sql_candidates(
     } else {
         vec!["user", "assistant", "synthetic", "system"]
     };
-    let sql = |cond: &str| {
+    let sql = |only: &str, cond: &str| {
         format!(
-            "select distinct session_id from session_message where type in ({}) and {cond}",
+            "select distinct session_id from session_message where {only}type in ({}) and {cond}",
             vec!["?"; types.len()].join(",")
         )
     };
@@ -258,31 +267,54 @@ fn sql_candidates(
     if roles.iter().any(|r| matches!(*r, "tool" | "result")) {
         part_types.push("tool".to_owned());
     }
-    let part_sql = |cond: &str| {
+    let part_sql = |only: &str, cond: &str| {
         format!(
-            "select distinct session_id from session_part where type in ({}) and {cond}",
+            "select distinct session_id from session_part where {only}type in ({}) and {cond}",
             vec!["?"; part_types.len()].join(",")
         )
     };
     let parts =
         !part_types.is_empty() && crate::storage::sqlite::table_exists(&con, "session_part")?;
     for (i, term) in terms.iter().enumerate() {
+        // After the first term, only sessions that held every earlier term can matter.
+        let (only, only_args) = only_ids("session_id", if i == 0 { within } else { Some(&ids) });
         let (cond, term_args) = sql_term("data", term);
-        let mut args: Vec<String> = types.iter().map(|t| t.to_string()).collect();
+        let mut args = only_args.clone();
+        args.extend(types.iter().map(|t| t.to_string()));
         args.extend(term_args.iter().cloned());
-        let mut got = query(&sql(&cond), args)?;
+        let mut got = query(&sql(&only, &cond), args)?;
         if parts {
-            let mut args = part_types.clone();
+            let mut args = only_args;
+            args.extend(part_types.iter().cloned());
             args.extend(term_args);
-            got.extend(query(&part_sql(&cond), args)?);
+            got.extend(query(&part_sql(&only, &cond), args)?);
         }
         if i == 0 {
             ids = got;
         } else {
             ids.retain(|id| got.contains(id));
         }
+        if ids.is_empty() {
+            break;
+        }
     }
     Ok(ids)
+}
+/// The leading `where` clause that keeps only rows whose `column` is one of `ids`, and
+/// its argument (the ids as one JSON array, so any number fits one parameter). SQLite
+/// drives the lookup from the list through the store's index on `column`.
+fn only_ids(column: &str, ids: Option<&HashSet<String>>) -> (String, Vec<String>) {
+    match ids {
+        Some(ids) => {
+            let mut ids: Vec<&String> = ids.iter().collect();
+            ids.sort();
+            (
+                format!("{column} in (select value from json_each(?)) and "),
+                vec![serde_json::to_string(&ids).expect("string ids serialize")],
+            )
+        }
+        None => (String::new(), Vec::new()),
+    }
 }
 /// T3 threads whose messages or completed tools hold every term, from the
 /// v1 (`state.sqlite`) or v2 (`statev2.sqlite`) projection tables.
@@ -291,6 +323,7 @@ fn t3_candidates(
     v2: bool,
     terms: &[String],
     roles: &[&str],
+    within: Option<&HashSet<String>>,
 ) -> Result<HashSet<String>> {
     register_may_hold(con)?;
     let query = |sql: &str, args: Vec<String>| -> Result<HashSet<String>> {
@@ -299,17 +332,19 @@ fn t3_candidates(
             .query_map(params_from_iter(args), |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<_>>()?)
     };
-    let (messages, text, tools) = if v2 {
+    let (messages, text, tools, tool_kind) = if v2 {
         (
             "orchestration_v2_projection_messages",
             "payload_json",
-            "select distinct thread_id from orchestration_v2_projection_turn_items where type in ('command_execution','dynamic_tool','file_change','file_search','web_search') and status in ('completed','failed')",
+            "orchestration_v2_projection_turn_items",
+            "type in ('command_execution','dynamic_tool','file_change','file_search','web_search') and status in ('completed','failed')",
         )
     } else {
         (
             "projection_thread_messages",
             "text",
-            "select distinct thread_id from projection_thread_activities where kind='tool.completed'",
+            "projection_thread_activities",
+            "kind='tool.completed'",
         )
     };
     let mut msg_roles = Vec::new();
@@ -325,14 +360,17 @@ fn t3_candidates(
     // as OpenCode's sessions are.
     let mut ids = HashSet::new();
     for (i, term) in terms.iter().enumerate() {
+        // After the first term, only threads that held every earlier term can matter.
+        let (only, only_args) = only_ids("thread_id", if i == 0 { within } else { Some(&ids) });
         let mut got = HashSet::new();
         if !msg_roles.is_empty() {
             let (cond, args) = sql_term(text, term);
             let sql = format!(
-                "select distinct thread_id from {messages} where role in ({}) and {cond}",
+                "select distinct thread_id from {messages} where {only}role in ({}) and {cond}",
                 vec!["?"; msg_roles.len()].join(","),
             );
-            let mut all = msg_roles.clone();
+            let mut all = only_args.clone();
+            all.extend(msg_roles.iter().cloned());
             all.extend(args);
             got.extend(query(&sql, all)?);
         }
@@ -345,12 +383,22 @@ fn t3_candidates(
                 &["payload_json", "summary"]
             };
             let (cond, args) = tool_term(columns, term);
-            got.extend(query(&format!("{tools} and {cond}"), args)?);
+            let mut all = only_args;
+            all.extend(args);
+            got.extend(query(
+                &format!(
+                    "select distinct thread_id from {tools} where {only}{tool_kind} and {cond}"
+                ),
+                all,
+            )?);
         }
         if i == 0 {
             ids = got;
         } else {
             ids.retain(|id| got.contains(id));
+        }
+        if ids.is_empty() {
+            break;
         }
     }
     Ok(ids)
@@ -756,7 +804,8 @@ pub fn prefilter_candidates_multi(
                 if terms.is_empty() {
                     continue;
                 }
-                match sql_candidates(ctx, &h, terms, scope) {
+                let window: HashSet<String> = rs.iter().map(|r| s(r, "id").to_owned()).collect();
+                match sql_candidates(ctx, &h, terms, scope, Some(&window)) {
                     Ok(ids) => candidates[i]
                         .extend(rs.iter().filter(|r| ids.contains(s(r, "id"))).cloned()),
                     Err(e) => ctx.diagnostic("store_unreadable", Some(&h), None, e.to_string()),
@@ -1464,7 +1513,7 @@ mod sql_tests {
         let mut ctx = Context::from_env();
         ctx.home = temp.path().to_owned();
         assert_eq!(
-            sql_candidates(&ctx, "t3", &[phrase], &["tool"]).unwrap(),
+            sql_candidates(&ctx, "t3", &[phrase], &["tool"], None).unwrap(),
             HashSet::from(["long".into()])
         );
     }
@@ -1483,39 +1532,46 @@ mod sql_tests {
         ctx.home = temp.path().to_owned();
         let terms = vec!["alpha".into(), "beta".into()];
         assert_eq!(
-            sql_candidates(&ctx, "t3", &terms, &["prompt"]).unwrap(),
+            sql_candidates(&ctx, "t3", &terms, &["prompt"], None).unwrap(),
             HashSet::from(["same".into(), "split".into()])
         );
         assert_eq!(
-            sql_candidates(&ctx, "t3", &terms, &["assistant"]).unwrap(),
+            sql_candidates(&ctx, "t3", &terms, &["assistant"], None).unwrap(),
             HashSet::from(["reply".into()])
         );
         assert_eq!(
-            sql_candidates(&ctx, "t3", &terms, &["tool"]).unwrap(),
+            sql_candidates(&ctx, "t3", &terms, &["tool"], None).unwrap(),
             HashSet::from(["tool".into(), "summary-only".into()])
         );
         // A literal `%` found only in a v1 tool summary. As a LIKE wildcard it also
         // keeps every row the earlier prefilter kept, here all of them.
         assert!(
-            sql_candidates(&ctx, "t3", &["%".into()], &["tool"])
+            sql_candidates(&ctx, "t3", &["%".into()], &["tool"], None)
                 .unwrap()
                 .contains("summary-only")
         );
         assert_eq!(
-            sql_candidates(&ctx, "t3", &["alpha".into(), "50% alpha".into()], &["tool"]).unwrap(),
+            sql_candidates(
+                &ctx,
+                "t3",
+                &["alpha".into(), "50% alpha".into()],
+                &["tool"],
+                None
+            )
+            .unwrap(),
             HashSet::from(["summary-only".into()])
         );
         // The event text joins the summary (the name) and the payload's input with a
         // space, so a term may span the two columns.
         assert!(
-            sql_candidates(&ctx, "t3", &["50% done".into()], &["tool"])
+            sql_candidates(&ctx, "t3", &["50% done".into()], &["tool"], None)
                 .unwrap()
                 .contains("span")
         );
         // The reader must coexist with an uncommitted WAL writer and see only committed data.
         writer.execute_batch("BEGIN IMMEDIATE; INSERT INTO projection_thread_messages VALUES ('uncommitted','user','alpha beta');").unwrap();
         assert_eq!(
-            sql_candidates(&ctx, "t3", &terms, &["prompt"]).unwrap(),
+            sql_candidates(&ctx, "t3", &terms, &["prompt"], None).unwrap(),
             HashSet::from(["same".into(), "split".into()])
         );
         writer.execute_batch("ROLLBACK").unwrap();
@@ -1532,17 +1588,102 @@ mod sql_tests {
         ctx.home = temp.path().to_owned();
         let terms = vec!["alpha".into(), "beta".into()];
         assert_eq!(
-            sql_candidates(&ctx, "t3", &terms, &["prompt"]).unwrap(),
+            sql_candidates(&ctx, "t3", &terms, &["prompt"], None).unwrap(),
             HashSet::from(["v1".into(), "v2".into(), "v2-split".into()])
         );
         assert_eq!(
-            sql_candidates(&ctx, "t3", &terms, &["assistant"]).unwrap(),
+            sql_candidates(&ctx, "t3", &terms, &["assistant"], None).unwrap(),
             HashSet::from(["v2-reply".into()])
         );
         assert_eq!(
-            sql_candidates(&ctx, "t3", &terms, &["tool"]).unwrap(),
+            sql_candidates(&ctx, "t3", &terms, &["tool"], None).unwrap(),
             HashSet::from(["v2-tool".into()])
         );
+    }
+
+    /// A `--since` window reads only its own threads and sessions: a match outside it
+    /// is not returned, and each query looks the window's ids up through the store's
+    /// index on the id column instead of scanning every row (3 Dec 2026: a whole-store
+    /// scan of a 14 GB statev2.sqlite took 2 min for a 113-thread window).
+    #[test]
+    fn sql_prefilter_reads_only_the_window() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join(".t3").join("userdata");
+        std::fs::create_dir_all(&dir).unwrap();
+        rusqlite::Connection::open(dir.join("state.sqlite")).unwrap().execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE projection_thread_messages(thread_id TEXT,role TEXT,text TEXT); CREATE TABLE projection_thread_activities(thread_id TEXT,kind TEXT,summary TEXT,payload_json TEXT); INSERT INTO projection_thread_messages VALUES ('v1-in','user','alpha beta'),('v1-out','user','alpha beta'); INSERT INTO projection_thread_activities VALUES ('v1-in','tool.completed','alpha beta','{}'),('v1-out','tool.completed','alpha beta','{}');").unwrap();
+        let v2 = rusqlite::Connection::open(dir.join("statev2.sqlite")).unwrap();
+        v2.execute_batch(r#"PRAGMA journal_mode=WAL; CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT,role TEXT,payload_json TEXT,created_at TEXT,message_id TEXT); CREATE INDEX orchestration_v2_projection_messages_thread_created_idx ON orchestration_v2_projection_messages(thread_id, created_at, message_id); CREATE TABLE orchestration_v2_projection_turn_items(thread_id TEXT,type TEXT,status TEXT,payload_json TEXT); CREATE INDEX orchestration_v2_projection_turn_items_thread_type_idx ON orchestration_v2_projection_turn_items(thread_id, type, status); INSERT INTO orchestration_v2_projection_messages(thread_id,role,payload_json) VALUES ('v2-in','user','{"text":"alpha beta"}'),('v2-out','user','{"text":"alpha beta"}'),('v2-split','user','{"text":"alpha"}'),('v2-split','user','{"text":"beta"}'); INSERT INTO orchestration_v2_projection_turn_items VALUES ('v2-in','command_execution','completed','{"output":"alpha beta"}'),('v2-out','command_execution','completed','{"output":"alpha beta"}');"#).unwrap();
+        let mut ctx = Context::from_env();
+        ctx.home = temp.path().to_owned();
+        ctx.data_home = Some(temp.path().join("data"));
+        let oc_db = OpenCode::path(&ctx);
+        std::fs::create_dir_all(oc_db.parent().unwrap()).unwrap();
+        rusqlite::Connection::open(&oc_db).unwrap().execute_batch(r#"PRAGMA journal_mode=WAL; CREATE TABLE session_message(session_id TEXT,type TEXT,data TEXT); CREATE INDEX session_message_session_type_seq_idx ON session_message(session_id,type); CREATE TABLE session_part(session_id TEXT,type TEXT,data TEXT); CREATE INDEX session_part_session_message_idx ON session_part(session_id); INSERT INTO session_message VALUES ('oc-in','user','alpha beta'),('oc-out','user','alpha beta'); INSERT INTO session_part VALUES ('oc-in','tool','alpha beta'),('oc-out','tool','alpha beta'),('oc-part-in','tool','alpha beta'),('oc-part-out','tool','alpha beta');"#).unwrap();
+        let terms: Vec<String> = vec!["alpha".into(), "beta".into()];
+        let window = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<HashSet<_>>();
+        let t3 = window(&["v1-in", "v2-in", "v2-split"]);
+        for roles in [&["prompt"][..], &["tool"][..]] {
+            let all = sql_candidates(&ctx, "t3", &terms, roles, None).unwrap();
+            let got = sql_candidates(&ctx, "t3", &terms, roles, Some(&t3)).unwrap();
+            assert!(
+                all.contains("v1-out") && all.contains("v2-out"),
+                "{roles:?}: {all:?}"
+            );
+            assert_eq!(got, all.intersection(&t3).cloned().collect(), "{roles:?}");
+        }
+        let oc_window = window(&["oc-in"]);
+        for roles in [&["prompt"][..], &["tool"][..]] {
+            assert_eq!(
+                sql_candidates(&ctx, "opencode", &terms, roles, Some(&oc_window)).unwrap(),
+                oc_window,
+                "{roles:?}"
+            );
+            assert!(
+                sql_candidates(&ctx, "opencode", &terms, roles, None)
+                    .unwrap()
+                    .contains("oc-out")
+            );
+        }
+        // Sessions whose terms are only in tool parts: the `session_part` query alone
+        // finds them, and it too keeps to the window.
+        let parts_window = window(&["oc-part-in"]);
+        assert_eq!(
+            sql_candidates(&ctx, "opencode", &terms, &["tool"], Some(&parts_window)).unwrap(),
+            parts_window
+        );
+        let all = sql_candidates(&ctx, "opencode", &terms, &["tool"], None).unwrap();
+        assert!(
+            all.contains("oc-part-in") && all.contains("oc-part-out"),
+            "{all:?}"
+        );
+        assert!(
+            sql_candidates(&ctx, "t3", &terms, &["prompt"], Some(&HashSet::new()))
+                .unwrap()
+                .is_empty()
+        );
+        // The window's lookup goes through the thread index, not a scan of the table.
+        let (only, args) = only_ids("thread_id", Some(&t3));
+        for sql in [
+            format!(
+                "explain query plan select distinct thread_id from orchestration_v2_projection_messages where {only}role in ('user') and payload_json like '%a%'"
+            ),
+            format!(
+                "explain query plan select distinct thread_id from orchestration_v2_projection_turn_items where {only}type in ('command_execution') and status in ('completed') and payload_json like '%a%'"
+            ),
+        ] {
+            let plan: Vec<String> = v2
+                .prepare(&sql)
+                .unwrap()
+                .query_map(params_from_iter(&args), |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert!(
+                plan.iter()
+                    .any(|step| step.starts_with("SEARCH") && step.contains("USING INDEX")),
+                "{sql}: {plan:?}"
+            );
+        }
     }
 
     /// The scorer lowercases decoded text, so the SQL prefilter must keep a thread
@@ -1559,7 +1700,7 @@ mod sql_tests {
         ctx.home = temp.path().to_owned();
         let find = |terms: &[&str], roles: &[&str]| {
             let terms: Vec<String> = terms.iter().map(|t| t.to_string()).collect();
-            sql_candidates(&ctx, "t3", &terms, roles).unwrap()
+            sql_candidates(&ctx, "t3", &terms, roles, None).unwrap()
         };
         assert_eq!(
             find(&["\"hi\""], &["prompt"]),
@@ -1592,14 +1733,14 @@ mod sql_tests {
         let mut ctx = Context::from_env();
         ctx.home = temp.path().to_owned();
         let find =
-            |term: &str| sql_candidates(&ctx, "t3", &[term.to_owned()], &["prompt"]).unwrap();
+            |term: &str| sql_candidates(&ctx, "t3", &[term.to_owned()], &["prompt"], None).unwrap();
         assert_eq!(find("Σ"), HashSet::from(["sigma".into()]));
         assert_eq!(find("échec"), HashSet::from(["escaped".into()]));
         assert_eq!(find("needle\"tail"), HashSet::from(["quote".into()]));
         assert_eq!(find("kelvinprobe"), HashSet::from(["kelvin".into()]));
         let terms = vec!["café".to_owned(), "\\u0041".to_owned()];
         assert_eq!(
-            sql_candidates(&ctx, "t3", &terms, &["prompt"]).unwrap(),
+            sql_candidates(&ctx, "t3", &terms, &["prompt"], None).unwrap(),
             HashSet::from(["v1-literal".into()])
         );
     }
@@ -1618,7 +1759,7 @@ mod sql_tests {
         let mut ctx = Context::from_env();
         ctx.home = temp.path().to_owned();
         let find =
-            |term: &str| sql_candidates(&ctx, "t3", &[term.to_owned()], &["prompt"]).unwrap();
+            |term: &str| sql_candidates(&ctx, "t3", &[term.to_owned()], &["prompt"], None).unwrap();
         assert_eq!(find("kelvinprobe"), HashSet::from(["kelvin".into()]));
         assert_eq!(find("needleprobe"), HashSet::from(["letter".into()]));
         assert_eq!(find("foo%/bar"), HashSet::from(["slash".into()]));
@@ -1667,7 +1808,7 @@ mod sql_tests {
             let mut ctx = Context::from_env();
             ctx.home = temp.path().to_owned();
             assert_eq!(
-                sql_candidates(&ctx, "t3", &terms, &["prompt", "tool"]).unwrap(),
+                sql_candidates(&ctx, "t3", &terms, &["prompt", "tool"], None).unwrap(),
                 HashSet::from([want.into()])
             );
             let diagnostics = ctx.diagnostics.borrow();
