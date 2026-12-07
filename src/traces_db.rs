@@ -7,13 +7,12 @@ use crate::{
     scope::ScopeConfig,
     scrub::{CopySet, omit_blobs},
     storage::{jsonl, sqlite},
-    util::{iso, opt_s, parse_ts, s, value_text},
+    util::{iso, opt_s, parse_ts, s, sha256_hex, value_text},
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
@@ -36,12 +35,9 @@ pub fn path(ctx: &Context, override_path: Option<&Path>) -> PathBuf {
     )
 }
 
-fn sha(text: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(text))
-}
-
 pub fn event_key(harness: &str, source_key: &str, native_id: &str, block_idx: usize) -> String {
-    sha(format!("{harness}|{source_key}|{native_id}|{block_idx}").as_bytes())[..32].to_owned()
+    sha256_hex(format!("{harness}|{source_key}|{native_id}|{block_idx}").as_bytes())[..32]
+        .to_owned()
 }
 
 pub(crate) fn check_schema(con: &Connection) -> Result<()> {
@@ -1065,7 +1061,7 @@ fn events_as_batch(
 }
 
 fn digest_window(window: &[u8]) -> String {
-    sha(&window[window.len().saturating_sub(TAIL as usize)..])
+    sha256_hex(&window[window.len().saturating_sub(TAIL as usize)..])
 }
 
 fn stream_lines(
@@ -1188,7 +1184,7 @@ fn latest_source(row: &Session, real: Option<&Path>) -> Result<String> {
         row["source_count"],
         modified
     ]);
-    Ok(sha(version.to_string().as_bytes()))
+    Ok(sha256_hex(version.to_string().as_bytes()))
 }
 
 fn sync_session(
@@ -1206,7 +1202,7 @@ fn sync_session(
         return Ok(false);
     }
     let session_id = crate::scrub::scrub(raw_id);
-    let key = sha(format!("{host}|{harness}|{}|{raw_id}", s(row, "home")).as_bytes());
+    let key = sha256_hex(format!("{host}|{harness}|{}|{raw_id}", s(row, "home")).as_bytes());
     let old = watermark(tx, &key)?;
     let source = ctx.expand(s(row, "path"));
     let transcript = matches!(harness, "claude" | "codex" | "grok" | "antigravity")
@@ -1247,7 +1243,7 @@ fn sync_session(
     let compressed_tail = if mode == "compressed" {
         let mut file = File::open(transcript.as_ref().unwrap())?;
         let length = file.metadata()?.len();
-        sha(&tail(&mut file, length)?)
+        sha256_hex(&tail(&mut file, length)?)
     } else {
         String::new()
     };
@@ -1262,7 +1258,7 @@ fn sync_session(
             let size = file.metadata()?.len();
             if old.offset <= size {
                 window = tail(file, old.offset)?;
-                append = sha(&window) == old.tail;
+                append = sha256_hex(&window) == old.tail;
                 if append && old.offset == size && old.version == version {
                     return Ok(false);
                 }
@@ -1688,6 +1684,14 @@ fn repo_root(cwd: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_key_stays_the_first_32_hex_chars_of_sha256() {
+        assert_eq!(
+            event_key("claude", "home", "abc", 0),
+            "5e58009a9116c4aa1285417b2bca4e53"
+        );
+    }
 
     #[test]
     fn shell_commit_detection_handles_flags_chains_and_subshells() {

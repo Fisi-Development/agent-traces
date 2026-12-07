@@ -2,6 +2,7 @@ use crate::model::{Event, Session};
 use anyhow::{Result, bail};
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 pub fn s<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
 }
@@ -26,6 +27,10 @@ pub const TOOL_PREVIEW_CHARS: usize = 400;
 /// The first `FIRST_PROMPT_CHARS` characters, cut on a char boundary.
 pub fn first_prompt(text: &str) -> String {
     text.chars().take(FIRST_PROMPT_CHARS).collect()
+}
+/// Fixed-width lowercase SHA-256 hex, the one spelling for event keys, watermarks and index tails.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
 }
 pub fn parse_ts(v: &Value) -> Option<DateTime<Utc>> {
     if v.is_null() {
@@ -146,6 +151,14 @@ pub fn clip(text: &str, n: usize) -> String {
             t.chars().take(n).collect::<String>().trim_end(),
             len - n
         )
+    }
+}
+
+pub fn clip_ellipsis(text: &str, max_chars: usize) -> String {
+    if text.chars().count() > max_chars && max_chars > 0 {
+        text.chars().take(max_chars - 1).collect::<String>() + "…"
+    } else {
+        text.chars().take(max_chars).collect()
     }
 }
 /// `a`, `b` and `c`: names as an English list.
@@ -310,6 +323,35 @@ mod tests {
             "{\"a\": 1, \"b\": [true, null]}"
         );
         assert_eq!(value_text(&serde_json::json!(3)), "3");
+    }
+    #[test]
+    fn clip_marks_overflow_with_a_counted_note_outside_the_budget() {
+        assert_eq!(clip("  a  b  ", 80), "a  b");
+        assert_eq!(clip("abcdef", 4), "abcd\n[… 2 more chars]");
+    }
+    #[test]
+    fn clip_ellipsis_keeps_a_hard_budget_including_zero_without_trimming() {
+        assert_eq!(clip_ellipsis("abcdef", 6), "abcdef");
+        assert_eq!(clip_ellipsis("abcdef", 5), "abcd…");
+        assert_eq!(clip_ellipsis("a  b", 80), "a  b");
+        assert_eq!(clip_ellipsis("abcdef", 0), "");
+    }
+    #[test]
+    fn sha256_hex_keeps_every_digest_fixed_width() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let leading_zero = sha256_hex(b"harbor-73");
+        assert_eq!(
+            leading_zero,
+            "0045453fe5b03be70c4b1da54ac37ce89f0dbbec8e9a8c9482197d859ab88d89"
+        );
+        assert_eq!(leading_zero.len(), 64);
     }
     #[test]
     fn truth_follows_python_truthiness() {

@@ -10,12 +10,11 @@ use crate::{
     context::Context,
     model::{Diagnostic, Event, Session},
     storage::jsonl,
-    util::{event_text, s},
+    util::{event_text, s, sha256_hex},
 };
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
@@ -192,7 +191,7 @@ fn read_events(
     let hash = if compressed {
         String::new()
     } else {
-        hex_sha256(&tail[tail.len().saturating_sub(TAIL_BYTES as usize)..])
+        sha256_hex(&tail[tail.len().saturating_sub(TAIL_BYTES as usize)..])
     };
     Ok((rows, consumed, hash, issues))
 }
@@ -212,13 +211,6 @@ fn missing(path: &Path) -> bool {
     })
 }
 
-fn hex_sha256(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
 /// True when the bytes of `real` ending at `offset` (up to `TAIL_BYTES`) hash to
 /// `want`: the file still begins with what was indexed, as far as that window
 /// can tell.
@@ -231,7 +223,7 @@ fn tail_matches(real: &Path, offset: u64, want: &str) -> bool {
         file.take(offset - from).read_to_end(&mut buf)?;
         Ok(buf)
     };
-    matches!(read(), Ok(buf) if buf.len() as u64 == offset.min(TAIL_BYTES) && hex_sha256(&buf) == want)
+    matches!(read(), Ok(buf) if buf.len() as u64 == offset.min(TAIL_BYTES) && sha256_hex(&buf) == want)
 }
 
 struct Stored {

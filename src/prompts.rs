@@ -2,7 +2,7 @@ use crate::{
     adapters::t3::T3,
     context::Context,
     core::{self, Filters},
-    util::{parse_ts, redact, s, truth},
+    util::{clip_ellipsis, parse_ts, redact, s, truth},
 };
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -31,16 +31,8 @@ fn guard_classifier_cwd(cwd: &str) -> bool {
         .ends_with("/.agent-guard/llm-cwd")
 }
 
-fn clip(text: &str, max_chars: usize) -> String {
-    if text.chars().count() > max_chars && max_chars > 0 {
-        text.chars().take(max_chars - 1).collect::<String>() + "…"
-    } else {
-        text.chars().take(max_chars).collect()
-    }
-}
-
 fn redact_and_clip(text: &str, max_chars: usize) -> String {
-    clip(&redact(text), max_chars)
+    clip_ellipsis(&redact(text), max_chars)
 }
 
 const KEEP_END_GAP: &str = " […] ";
@@ -52,7 +44,7 @@ fn redact_and_clip_keeping_end(text: &str, max_chars: usize) -> String {
     let chars: Vec<char> = redacted.chars().collect();
     let gap = KEEP_END_GAP.chars().count();
     if chars.len() <= max_chars || max_chars < gap + 3 {
-        return clip(&redacted, max_chars);
+        return clip_ellipsis(&redacted, max_chars);
     }
     let head = (max_chars - gap) / 3;
     let tail = max_chars - gap - head;
