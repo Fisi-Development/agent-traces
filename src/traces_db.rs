@@ -7,7 +7,7 @@ use crate::{
     scope::ScopeConfig,
     scrub::{CopySet, omit_blobs},
     storage::{jsonl, sqlite},
-    util::{iso, opt_s, parse_ts, s},
+    util::{iso, opt_s, parse_ts, s, value_text},
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use regex::Regex;
@@ -965,12 +965,7 @@ impl SessionWriter<'_> {
         };
         let ts = event.ts.map(iso).unwrap_or_else(|| self.started.to_owned());
         let call_id = event.tool_use_id.or(event.id);
-        let tool_input = event.input.as_ref().map(|input| {
-            input
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| input.to_string())
-        });
+        let tool_input = event.input.as_ref().map(value_text);
         let inserted = self.tx.prepare_cached(
             "INSERT INTO events(event_key,session_id,host,seq,ts,role,kind,tool_name,tool_use_id,is_error,exit_code,duration_ms,model,phase,text,tool_input,blob_omitted,scope)
              VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING"

@@ -19,6 +19,14 @@ pub fn truth(v: &Value) -> bool {
         Value::Number(n) => n.as_f64() != Some(0.),
     }
 }
+/// Session row first-prompt preview length, shared by every adapter.
+pub const FIRST_PROMPT_CHARS: usize = 600;
+/// Tool-result preview length.
+pub const TOOL_PREVIEW_CHARS: usize = 400;
+/// The first `FIRST_PROMPT_CHARS` characters, cut on a char boundary.
+pub fn first_prompt(text: &str) -> String {
+    text.chars().take(FIRST_PROMPT_CHARS).collect()
+}
 pub fn parse_ts(v: &Value) -> Option<DateTime<Utc>> {
     if v.is_null() {
         return None;
@@ -200,6 +208,12 @@ pub fn python_json(v: &Value) -> String {
         _ => v.to_string(),
     }
 }
+/// Return a string value directly, or render non-string JSON with Python spacing.
+pub fn value_text(v: &Value) -> String {
+    v.as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| python_json(v))
+}
 pub fn redact(text: &str) -> String {
     use std::sync::LazyLock;
     static P: LazyLock<Vec<regex::Regex>> = LazyLock::new(|| {
@@ -227,6 +241,29 @@ pub fn redact(text: &str) -> String {
     }
     out
 }
+
+/// Recursively redacts a JSON value's strings in place. Object keys join only
+/// when `redact_keys` is true: exported command output redacts keys, while the
+/// T3 event payload projection passes false so persisted field names stay stable.
+pub fn redact_value(value: &mut Value, redact_keys: bool) {
+    match value {
+        Value::String(text) => *text = redact(text),
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| redact_value(item, redact_keys)),
+        Value::Object(fields) => {
+            let owned = std::mem::take(fields);
+            *fields = owned
+                .into_iter()
+                .map(|(key, mut item)| {
+                    redact_value(&mut item, redact_keys);
+                    (if redact_keys { redact(&key) } else { key }, item)
+                })
+                .collect();
+        }
+        _ => {}
+    }
+}
 pub fn utc_requested() -> bool {
     std::env::var("TZ").is_ok_and(|s| matches!(s.as_str(), "UTC" | "UTC0" | "GMT" | "GMT0"))
 }
@@ -252,9 +289,27 @@ mod tests {
         }
     }
     #[test]
+    fn first_prompt_cuts_on_a_char_boundary() {
+        assert_eq!(first_prompt("hi"), "hi");
+        let text = "a".repeat(FIRST_PROMPT_CHARS - 1) + "🦀🦀🦀";
+        let cut = first_prompt(&text);
+        assert!(cut.is_char_boundary(cut.len()));
+        assert_eq!(cut.chars().count(), FIRST_PROMPT_CHARS);
+        assert_eq!(first_prompt("").chars().count(), 0);
+    }
+    #[test]
     fn epoch_milliseconds_round_to_python_microseconds() {
         let d = parse_ts(&serde_json::json!(1790330400172_i64)).unwrap();
         assert_eq!(d.timestamp_subsec_micros(), 172000);
+    }
+    #[test]
+    fn value_text_passes_strings_through_and_renders_other_json_as_python() {
+        assert_eq!(value_text(&serde_json::json!("plain")), "plain");
+        assert_eq!(
+            value_text(&serde_json::json!({"a": 1, "b": [true, null]})),
+            "{\"a\": 1, \"b\": [true, null]}"
+        );
+        assert_eq!(value_text(&serde_json::json!(3)), "3");
     }
     #[test]
     fn truth_follows_python_truthiness() {
@@ -279,6 +334,42 @@ mod tests {
         ] {
             assert!(truth(&v), "{v} should be true");
         }
+    }
+    #[test]
+    fn redact_value_redacts_nested_strings_and_keys_when_asked() {
+        let secret = "sk-abcdefghijklmnopqrst";
+        let mut value: Value = serde_json::from_str(&format!(
+            r#"{{"{s}":["{s}",{{"deep":"{s}"}}]}}"#,
+            s = secret
+        ))
+        .unwrap();
+        redact_value(&mut value, true);
+        assert_eq!(
+            value,
+            serde_json::json!({"<redacted>":["<redacted>",{"deep":"<redacted>"}]})
+        );
+    }
+    #[test]
+    fn redact_value_keeps_payload_field_names_without_the_key_flag() {
+        let mut value: Value = serde_json::from_str(
+            r#"{"title":"t sk-abcdefghijklmnopqrst","rows":["sk-abcdefghijklmnopqrst"]}"#,
+        )
+        .unwrap();
+        redact_value(&mut value, false);
+        assert_eq!(
+            value,
+            serde_json::json!({"title":"t <redacted>","rows":["<redacted>"]})
+        );
+    }
+    #[test]
+    fn redacted_key_collapses_colliding_entries_into_one() {
+        let mut value: Value =
+            serde_json::from_str(r#"{"sk-aaaaaaaaaaaaaaaaaaaa":1,"sk-ant-bbbbbbbbbbbbbbbb":2}"#)
+                .unwrap();
+        redact_value(&mut value, true);
+        let fields = value.as_object().unwrap();
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields["<redacted>"], serde_json::json!(2));
     }
 }
 

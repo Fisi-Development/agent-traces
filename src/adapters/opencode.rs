@@ -3,7 +3,7 @@ use crate::{
     context::Context,
     model::{Event, Session},
     storage::sqlite as db,
-    util::{opt_s, parse_ts, s, truth},
+    util::{opt_s, parse_ts, s, truth, value_text},
 };
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -326,10 +326,7 @@ fn block_events(
             };
             if truth(&body) || truth(&error) {
                 let body = db::or(&body, &error);
-                let text = body
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| body.to_string());
+                let text = value_text(&body);
                 // A 2.x part records when the call finished; the result is stamped then,
                 // not when the call started.
                 let done = parse_ts(&b["time"]["completed"]).or(ts);

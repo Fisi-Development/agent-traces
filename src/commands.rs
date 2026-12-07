@@ -81,17 +81,9 @@ fn artifact(path: PathBuf, text: String, quiet: bool) -> CommandOutput {
     }
 }
 fn redacted_json(value: &Value) -> Value {
-    match value {
-        Value::String(text) => Value::String(redact(text)),
-        Value::Array(items) => Value::Array(items.iter().map(redacted_json).collect()),
-        Value::Object(fields) => Value::Object(
-            fields
-                .iter()
-                .map(|(key, value)| (redact(key), redacted_json(value)))
-                .collect(),
-        ),
-        _ => value.clone(),
-    }
+    let mut out = value.clone();
+    redact_value(&mut out, true);
+    out
 }
 fn redacted_tool_input(input: &Value) -> Value {
     let parsed;

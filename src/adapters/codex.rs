@@ -3,7 +3,10 @@ use crate::{
     context::Context,
     model::{Event, Session},
     storage::{jsonl, sqlite as db},
-    util::{one_line, opt_s, parse_ts, python_json, s, truth},
+    util::{
+        TOOL_PREVIEW_CHARS, first_prompt, one_line, opt_s, parse_ts, python_json, s, truth,
+        value_text,
+    },
 };
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -104,7 +107,7 @@ impl Codex {
             Ok(rows.iter().map(|r| {
                 let parent=parents.get(s(r,"id")).cloned().unwrap_or(Value::Null);let src=s(r,"source");let sub=truth(&parent)||(!r["thread_source"].is_null()&&!matches!(s(r,"thread_source"),""|"user"))||src.contains("subagent");
                 let mut name=r["name"].clone();if !truth(&name)&&sub&&truth(&r["agent_nickname"]) {name=json!(format!("{} ({})",s(r,"agent_nickname"),if s(r,"agent_role").is_empty(){"subagent"}else{s(r,"agent_role")}));}
-                json!({"harness":"codex","home":ctx.tilde(home),"id":r["id"],"parent":parent,"kind":if sub{"subagent"}else if src=="exec"{"worker"}else{"main"},"cwd":r["cwd"],"branch":r["git_branch"],"title":if truth(&name){name}else{Value::Null},"first_prompt":if r.get("first_user_message").is_some(){json!(s(r,"first_user_message").chars().take(600).collect::<String>())}else{Value::Null},"started":db::stamp(&r["created_at"]),"updated":db::stamp(&r["updated_at"]),"model":r["model"],"path":r["rollout_path"],"archived":truth(&r["archived"]),"originator":r["originator"],"nickname":r["agent_nickname"]})
+                json!({"harness":"codex","home":ctx.tilde(home),"id":r["id"],"parent":parent,"kind":if sub{"subagent"}else if src=="exec"{"worker"}else{"main"},"cwd":r["cwd"],"branch":r["git_branch"],"title":if truth(&name){name}else{Value::Null},"first_prompt":if r.get("first_user_message").is_some(){json!(first_prompt(s(r,"first_user_message")))}else{Value::Null},"started":db::stamp(&r["created_at"]),"updated":db::stamp(&r["updated_at"]),"model":r["model"],"path":r["rollout_path"],"archived":truth(&r["archived"]),"originator":r["originator"],"nickname":r["agent_nickname"]})
             }).zip(rows.iter()).map(|(mut row,r):(Value,_)|{for (key,value) in crate::launch::fields(s(r,"first_user_message")){row[key]=value;}row}).collect())
         })();
         match result {
@@ -564,12 +567,16 @@ pub(crate) fn codex_event(rec: &Value) -> Option<Event> {
                 let text = if !truth(&output) {
                     String::new()
                 } else {
-                    output
-                        .as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| output.to_string())
+                    value_text(&output)
                 };
-                let first = text.chars().take(400).collect::<String>();
+                let probe = if !truth(&output) {
+                    String::new()
+                } else if let Some(sv) = output.as_str() {
+                    sv.to_owned()
+                } else {
+                    output.to_string()
+                };
+                let first = probe.chars().take(TOOL_PREVIEW_CHARS).collect::<String>();
                 let mut e = Event::new("result", text, ts);
                 static ERROR_RE: std::sync::LazyLock<regex::Regex> =
                     std::sync::LazyLock::new(|| {

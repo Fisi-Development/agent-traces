@@ -1793,12 +1793,12 @@ fn main() {
                     e.to_string(),
                 );
                 let status = if cmd.name() == "handoff"
-                    && ctx.diagnostics.borrow().iter().any(|d| {
-                        matches!(
-                            d.code.as_str(),
-                            "store_busy" | "store_unreadable" | "unsupported_storage_mode"
-                        )
-                    }) {
+                    && ctx
+                        .diagnostics
+                        .borrow()
+                        .iter()
+                        .any(|d| contract::handoff_partial_on_diagnostic(&d.code))
+                {
                     "partial"
                 } else {
                     status

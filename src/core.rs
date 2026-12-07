@@ -617,44 +617,55 @@ pub fn ensure_output_path(ctx: &Context, path: &std::path::Path) -> Result<std::
     }
     Ok(normalized)
 }
-pub fn write_artifacts(ctx: &Context, artifacts: &[(std::path::PathBuf, String)]) -> Result<()> {
+/// One atomic file write for the crate: create the parent directory, write `bytes`
+/// to a `{name_prefix}.{pid}.{seq}.tmp` sibling, sync, rename over `destination`,
+/// and remove the temp on failure. traces_db::open_writer keeps its own
+/// create-new-only store creation: a store must never replace an existing one.
+pub fn atomic_write(destination: &std::path::Path, bytes: &[u8], name_prefix: &str) -> Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    for (path, content) in artifacts {
-        let destination = ensure_output_path(ctx, path)?;
-        let parent = destination
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("output has no parent"))?;
-        std::fs::create_dir_all(parent)?;
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let temp = parent.join(format!(
-            ".agent-traces-{}-{stamp}-{}.tmp",
+    let parent = destination
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("output has no parent"))?;
+    std::fs::create_dir_all(parent)?;
+    let (temp, mut file) = loop {
+        let candidate = parent.join(format!(
+            "{name_prefix}.{}.{}.tmp",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        let result = (|| -> Result<()> {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp)?;
-            let text = if cfg!(windows) {
-                content.replace("\n", "\r\n")
-            } else {
-                content.clone()
-            };
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
-            drop(file);
-            std::fs::rename(&temp, &destination)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temp);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
         }
-        result?;
+    };
+    let result = (|| -> Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, destination)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+pub fn write_artifacts(ctx: &Context, artifacts: &[(std::path::PathBuf, String)]) -> Result<()> {
+    for (path, content) in artifacts {
+        let destination = ensure_output_path(ctx, path)?;
+        let text = if cfg!(windows) {
+            content.replace("\n", "\r\n")
+        } else {
+            content.clone()
+        };
+        atomic_write(&destination, text.as_bytes(), ".agent-traces")?;
     }
     Ok(())
 }
@@ -707,6 +718,33 @@ mod safety_tests {
         ctx.protect_source(&external);
         assert!(write_artifacts(&ctx, &[(external.clone(), "destructive".into())]).is_err());
         assert_eq!(std::fs::read_to_string(external).unwrap(), "unchanged");
+    }
+    #[test]
+    fn atomic_write_replaces_destination_and_leaves_no_temp() {
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("out").join("data.json");
+        atomic_write(&destination, b"first", "claude-meta-rust-v3").unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"first");
+        atomic_write(&destination, b"second", "claude-meta-rust-v3").unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"second");
+        let siblings: Vec<String> = std::fs::read_dir(destination.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(siblings, vec!["data.json".to_string()]);
+    }
+    #[test]
+    fn atomic_write_failure_removes_its_temp() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("out");
+        let destination = parent.join("occupied");
+        std::fs::create_dir_all(&destination).unwrap();
+        assert!(atomic_write(&destination, b"bytes", "claude-meta-rust-v3").is_err());
+        let siblings: Vec<String> = std::fs::read_dir(&parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(siblings, vec!["occupied".to_string()]);
     }
     #[test]
     fn t3_worktrees_are_writable_but_its_store_is_not() {
@@ -952,5 +990,24 @@ mod merge_t3_tests {
         assert!(out.get("source_version").is_none());
         assert!(out.get("source_count").is_none());
         assert_eq!(out["id"], "ses_1");
+    }
+
+    #[test]
+    fn atomic_write_skips_preexisting_temp_sibling_without_deleting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = ".collision-test";
+        let pid = std::process::id();
+        let existing = dir.path().join(format!("{prefix}.{pid}.0.tmp"));
+        std::fs::write(&existing, b"keep-me").unwrap();
+        for seq in 0..8 {
+            let sibling = dir.path().join(format!("{prefix}.{pid}.{seq}.tmp"));
+            if !sibling.exists() {
+                std::fs::write(&sibling, b"keep-me").unwrap();
+            }
+        }
+        let target = dir.path().join("out.json");
+        atomic_write(&target, b"fresh-payload", prefix).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"fresh-payload");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep-me");
     }
 }

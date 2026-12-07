@@ -3,7 +3,7 @@ use super::t3::T3;
 use crate::{
     context::Context,
     storage::sqlite as db,
-    util::{parse_since, redact, s},
+    util::{parse_since, redact_value, s},
 };
 use anyhow::Result;
 use clap::Args;
@@ -355,15 +355,6 @@ fn truncated_payload(payload: &Value, bytes: usize) -> Value {
     out
 }
 
-fn redact_payload(value: &mut Value) {
-    match value {
-        Value::String(text) => *text = redact(text),
-        Value::Array(values) => values.iter_mut().for_each(redact_payload),
-        Value::Object(values) => values.values_mut().for_each(redact_payload),
-        _ => {}
-    }
-}
-
 pub fn events(ctx: &Context, opts: &EventsArgs) -> Result<Value> {
     let con = T3::open_v2(ctx)?.ok_or_else(|| anyhow::anyhow!("T3 v2 store not found"))?;
     con.execute_batch("BEGIN")?;
@@ -469,7 +460,7 @@ pub fn events(ctx: &Context, opts: &EventsArgs) -> Result<Value> {
         }
         if opts.payload || selected_payload {
             let mut payload: Value = serde_json::from_str(s(row, "payload_json"))?;
-            redact_payload(&mut payload);
+            redact_value(&mut payload, false);
             let text = payload.to_string();
             row["payload"] = if opts.fields.is_empty() && text.chars().count() > 2000 {
                 truncated_payload(&payload, text.len())

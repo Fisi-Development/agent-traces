@@ -232,6 +232,39 @@ pub fn me_result(ctx: &Context, identifiers: &[(String, String)], rows: &[Sessio
     json!({"identifiers":ids,"sessions":resolved["candidates"]})
 }
 
+const KNOWN_DIAGNOSTIC_CODES: [(&str, bool, bool); 11] = [
+    ("store_unreadable", false, true),
+    ("store_busy", false, true),
+    ("unsupported_store", true, false),
+    ("malformed_record", false, false),
+    ("process_unverifiable", false, false),
+    ("invalid_argument", true, false),
+    ("ambiguous_identity", true, false),
+    ("not_found", true, false),
+    ("internal_error", false, false),
+    ("unsupported_storage_mode", false, true),
+    ("index_unavailable", true, false),
+];
+
+fn diagnostic_code(code: &str) -> &'static str {
+    KNOWN_DIAGNOSTIC_CODES
+        .iter()
+        .find(|(known, _, _)| *known == code)
+        .map_or("internal_error", |(known, _, _)| *known)
+}
+
+pub fn partial_on_diagnostic(code: &str) -> bool {
+    KNOWN_DIAGNOSTIC_CODES
+        .iter()
+        .any(|&(known, non_fatal, _)| known == code && !non_fatal)
+}
+
+pub fn handoff_partial_on_diagnostic(code: &str) -> bool {
+    KNOWN_DIAGNOSTIC_CODES
+        .iter()
+        .any(|&(known, _, handoff_partial)| known == code && handoff_partial)
+}
+
 pub fn envelope(ctx: &Context, command: &str, status: &str, result: Value) -> Value {
     let capability = match command {
         "find" => "search",
@@ -255,23 +288,16 @@ pub fn envelope(ctx: &Context, command: &str, status: &str, result: Value) -> Va
     });
     coverage.dedup();
     let mut diagnostics:Vec<Value> = ctx.diagnostics.borrow().iter().map(|d| {
-        let code = if ["store_unreadable","store_busy","unsupported_store","malformed_record","process_unverifiable","invalid_argument","ambiguous_identity","not_found","internal_error","unsupported_storage_mode","index_unavailable"].contains(&d.code.as_str()) {d.code.as_str()} else {"internal_error"};
+        let code = diagnostic_code(d.code.as_str());
         json!({"code":code,"severity":if ["info","warning","error"].contains(&d.severity.as_str()) {d.severity.as_str()} else {"warning"},
             "harness":d.harness,"store_id":d.store_id,"message":redact(&d.message),"retryable":d.retryable})
     }).collect();
     let incomplete = coverage
         .iter()
         .any(|c| ["unreadable", "busy", "unsupported_storage_mode"].contains(&s(c, "status")))
-        || diagnostics.iter().any(|d| {
-            ![
-                "unsupported_store",
-                "not_found",
-                "ambiguous_identity",
-                "invalid_argument",
-                "index_unavailable",
-            ]
-            .contains(&s(d, "code"))
-        });
+        || diagnostics
+            .iter()
+            .any(|d| partial_on_diagnostic(s(d, "code")));
     let status = if status == "error" {
         "error"
     } else if status == "partial" || incomplete {
@@ -371,6 +397,59 @@ mod tests {
         assert_eq!(out["complete"], false);
         assert!(!out["diagnostics"].as_array().unwrap().is_empty());
     }
+    #[test]
+    fn diagnostic_codes_match_the_schema_and_keep_their_partial_flags() {
+        let schema: Value =
+            serde_json::from_str(include_str!("../schemas/cli-v1.schema.json")).unwrap();
+        let codes: Vec<&str> = schema["$defs"]["diagnostic"]["properties"]["code"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|code| code.as_str().unwrap())
+            .collect();
+        let known: Vec<&str> = KNOWN_DIAGNOSTIC_CODES
+            .iter()
+            .map(|(code, _, _)| *code)
+            .collect();
+        assert_eq!(known, codes);
+        assert!(partial_on_diagnostic("store_unreadable"));
+        assert!(partial_on_diagnostic("store_busy"));
+        assert!(!partial_on_diagnostic("unsupported_store"));
+        assert!(partial_on_diagnostic("malformed_record"));
+        assert!(partial_on_diagnostic("process_unverifiable"));
+        assert!(!partial_on_diagnostic("invalid_argument"));
+        assert!(!partial_on_diagnostic("ambiguous_identity"));
+        assert!(!partial_on_diagnostic("not_found"));
+        assert!(partial_on_diagnostic("internal_error"));
+        assert!(partial_on_diagnostic("unsupported_storage_mode"));
+        assert!(!partial_on_diagnostic("index_unavailable"));
+        assert!(!partial_on_diagnostic("not_a_code"));
+        assert!(handoff_partial_on_diagnostic("store_unreadable"));
+        assert!(handoff_partial_on_diagnostic("store_busy"));
+        assert!(handoff_partial_on_diagnostic("unsupported_storage_mode"));
+        assert!(!handoff_partial_on_diagnostic("malformed_record"));
+        assert!(!handoff_partial_on_diagnostic("process_unverifiable"));
+        assert!(!handoff_partial_on_diagnostic("internal_error"));
+    }
+
+    #[test]
+    fn unknown_codes_become_internal_error_and_non_fatal_codes_stay_complete() {
+        let ctx = context();
+        ctx.diagnostic("not_a_code", None, None, "unexpected");
+        let out = envelope(&ctx, "ls", "ok", json!({}));
+        assert_eq!(out["diagnostics"][0]["code"], "internal_error");
+        assert_eq!(out["status"], "partial");
+        assert_eq!(out["complete"], false);
+
+        let ctx = context();
+        ctx.diagnostic("not_found", None, None, "nothing");
+        ctx.diagnostic("index_unavailable", None, None, "warming");
+        let out = envelope(&ctx, "ls", "ok", json!({}));
+        assert_eq!(out["status"], "ok");
+        assert_eq!(out["complete"], true);
+        assert_eq!(out["diagnostics"].as_array().unwrap().len(), 2);
+    }
+
     #[test]
     fn unsupported_liveness_is_complete_coverage() {
         let ctx = context();

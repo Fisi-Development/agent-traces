@@ -6,7 +6,7 @@ use crate::{
     context::Context,
     model::{Event, Session},
     storage::jsonl::records,
-    util::{iso, opt_s, parse_ts, s, truth},
+    util::{first_prompt, iso, opt_s, parse_ts, s, truth},
 };
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -85,7 +85,7 @@ fn row(ctx: &Context, dir: &Path) -> Value {
             if s(&r, "type") == "user" && !r["prompt_index"].is_null() {
                 let t = grok_user_text(&r["content"]);
                 if !t.is_empty() {
-                    first = json!(t.chars().take(600).collect::<String>());
+                    first = json!(first_prompt(&t));
                     break;
                 }
             }

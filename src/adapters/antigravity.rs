@@ -160,7 +160,7 @@ fn build_row(
         {
             let prompt = unwrap_user_text(s(&r, "content"));
             if !prompt.is_empty() {
-                first_prompt = json!(prompt.chars().take(600).collect::<String>());
+                first_prompt = json!(crate::util::first_prompt(&prompt));
             }
         }
         if model.is_null()

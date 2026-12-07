@@ -3,7 +3,7 @@ use crate::{
     context::Context,
     model::{Event, Session},
     storage::jsonl::{records, tail_lines},
-    util::{iso, one_line, opt_s, parse_ts, s, truth},
+    util::{first_prompt, iso, one_line, opt_s, parse_ts, s, truth},
 };
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -180,36 +180,15 @@ fn load_cache(ctx: &Context) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 fn save_cache(ctx: &Context, cache: &Value) {
-    use std::io::Write;
     let destination =
         match crate::core::ensure_output_path(ctx, &ctx.cache_dir.join("claude-meta-rust-v3.json"))
         {
             Ok(path) => path,
             Err(_) => return,
         };
-    let cache_dir = destination.parent().expect("cache destination has parent");
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let _ = (|| -> std::io::Result<()> {
-        fs::create_dir_all(cache_dir)?;
-        let temp = cache_dir.join(format!(
-            "claude-meta-rust-v3.{}.{}.tmp",
-            std::process::id(),
-            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        let result = (|| {
-            f.write_all(&serde_json::to_vec(cache)?)?;
-            drop(f);
-            fs::rename(&temp, &destination)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temp);
-        }
-        result
-    })();
+    if let Ok(bytes) = serde_json::to_vec(cache) {
+        let _ = crate::core::atomic_write(&destination, &bytes, "claude-meta-rust-v3");
+    }
 }
 fn extract(ctx: &Context, path: &Path) -> Value {
     let mut m = json!({"cwd":null,"branch":null,"title":null,"first_prompt":null,"started":null,"updated":null,"model":null,"entrypoint":null});
@@ -241,7 +220,7 @@ fn extract(ctx: &Context, path: &Path) -> Value {
                 if !text.is_empty() {
                     let (role, text) = classify_claude_text(&text, &r);
                     if role == "prompt" || role == "command" {
-                        m["first_prompt"] = json!(text.chars().take(600).collect::<String>());
+                        m["first_prompt"] = json!(first_prompt(&text));
                         for (key, value) in crate::launch::fields(&text) {
                             m[key] = value;
                         }
@@ -823,6 +802,27 @@ pub(crate) fn record_events(r: &Value) -> Vec<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_cache_writes_the_cache_file_without_leaving_a_temp() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ctx = Context::from_env();
+        ctx.home = temp.path().into();
+        ctx.cache_dir = temp.path().join("cache");
+        save_cache(&ctx, &json!({"runs": 1}));
+        let raw = fs::read(ctx.cache_dir.join("claude-meta-rust-v3.json")).unwrap();
+        let saved: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(saved["runs"], 1);
+        save_cache(&ctx, &json!({"runs": 2}));
+        let raw = fs::read(ctx.cache_dir.join("claude-meta-rust-v3.json")).unwrap();
+        let saved: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(saved["runs"], 2);
+        let siblings: Vec<String> = fs::read_dir(&ctx.cache_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(siblings, vec!["claude-meta-rust-v3.json".to_string()]);
+    }
 
     #[test]
     fn resolve_file_memo_is_opt_in_and_context_local() {

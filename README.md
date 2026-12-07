@@ -6,7 +6,7 @@ Read coding-agent sessions across Claude Code, Codex, T3 Code, OpenCode, Grok an
 Antigravity with one native executable. SQLite is bundled. Running the executable
 does not require Python, ripgrep, Cargo, or a separately installed SQLite.
 
-All eleven commands are implemented. Windows unit, schema, and golden parity
+Every CLI command is implemented. Windows unit, schema, and golden parity
 checks pass; the Linux musl executable cross-builds. Follow the native Windows,
 macOS ARM64/x64, and Linux [CI results](https://github.com/royalaid/agent-traces/actions/workflows/ci.yml).
 Stored golden outputs define the regression expectations. See
@@ -165,6 +165,10 @@ timestamps, parent thread and child thread, but never the task payload.
 | Command | Purpose |
 | --- | --- |
 | `where` | Locate stores and describe coverage |
+| `sync-db [--full] [--db PATH]` | Refresh the local normalized trace database |
+| `sql STATEMENT [--limit N] [--timeout-ms MS] [--json]` | Run one bounded, read-only SELECT |
+| `mcp [--db PATH]` | Serve local trace tools over stdio |
+| `export-delta --cursor PATH [--out PATH]` | Export normalized changes after a durable cursor |
 | `ls` | List, filter, project, or count sessions by date, harness, cwd, and keyword |
 | `find QUERY` | Rank matching sessions with BM25 |
 | `index` | Bring the `find` index up to date for every indexed session, with no time budget |
