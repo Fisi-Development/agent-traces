@@ -723,3 +723,201 @@ fn mcp_reads_and_searches_large_events_with_bounded_responses() {
         "serialized SQL response exceeds --max-bytes"
     );
 }
+
+#[test]
+fn session_commits_extracts_git_metadata_paired_shell_and_exports_delta() {
+    let fixture = Fixture::new();
+    let claude_path = fixture.path(".claude/projects/sample/commit-session.jsonl");
+    let full_sha = "0123456789ABCDEF0123456789abcdef01234567";
+    let claude_records = vec![
+        json!({"type":"user","uuid":"u1","timestamp":"2026-12-06T21:00:00Z","cwd":"/work/sample","message":{"content":"Make commits"}}),
+        json!({"type":"assistant","uuid":"a1","timestamp":"2026-12-06T21:00:01Z","message":{"content":[
+            {"type":"tool_use","id":"call-short-meta","name":"Bash","input":{"command":"git status"}},
+            {"type":"tool_use","id":"call-full-meta","name":"Bash","input":{"command":"git status"}},
+            {"type":"tool_use","id":"call-commit","name":"Bash","input":{"command":"git commit -m 'sample'"}},
+            {"type":"tool_use","id":"call-root","name":"Bash","input":{"command":"git -C /work/sample commit -m 'init'"}},
+            {"type":"tool_use","id":"call-chain","name":"Bash","input":{"command":"git add . && git commit -m 'chained'"}},
+            {"type":"tool_use","id":"call-err","name":"Bash","input":{"command":"git commit -m 'fail'"}},
+            {"type":"tool_use","id":"call-noncommit","name":"Bash","input":{"command":"echo '[tag deadbeef] fake'"}}
+        ]}}),
+        json!({"type":"user","uuid":"r1","timestamp":"2026-12-06T21:00:02Z","toolUseResult":{"gitOperation":{"commit":{"sha":"ABC1234"}}},"message":{"content":[
+            {"type":"tool_result","tool_use_id":"call-short-meta","is_error":false,"content":"ok"}
+        ]}}),
+        json!({"type":"user","uuid":"r2","timestamp":"2026-12-06T21:00:03Z","toolUseResult":{"gitOperation":{"commit":{"sha":full_sha}}},"message":{"content":[
+            {"type":"tool_result","tool_use_id":"call-full-meta","is_error":false,"content":"ok"}
+        ]}}),
+        json!({"type":"user","uuid":"r3","timestamp":"2026-12-06T21:00:04Z","message":{"content":[
+            {"type":"tool_result","tool_use_id":"call-commit","is_error":false,"content":"[main 59470C061D23] Add change\n 1 file changed"},
+            {"type":"tool_result","tool_use_id":"call-root","is_error":false,"content":"[main (root-commit) a1b2c3d] Initial commit\n 1 file changed"},
+            {"type":"tool_result","tool_use_id":"call-chain","is_error":false,"content":"[feat/demo 7654321fedcb] Chained commit\n 2 files changed"},
+            {"type":"tool_result","tool_use_id":"call-err","is_error":true,"content":"[main f00ba12] Should be ignored"},
+            {"type":"tool_result","tool_use_id":"call-noncommit","is_error":false,"content":"[tag deadbeef] fake"}
+        ]}}),
+    ];
+    lines(&claude_path, &claude_records, false);
+    assert_eq!(fixture.sync()["changed"], 1);
+    let con = fixture.db();
+    let commits: Vec<String> = con
+        .prepare("SELECT sha FROM session_commits WHERE session_id='commit-session' ORDER BY sha")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        commits,
+        vec![
+            full_sha.to_ascii_lowercase(),
+            "59470c061d23".to_owned(),
+            "7654321fedcb".to_owned(),
+            "a1b2c3d".to_owned(),
+            "abc1234".to_owned(),
+        ]
+    );
+    let cursor = fixture.path("commits-cursor.json");
+    let exported: Vec<Value> = fixture
+        .ok(&[
+            "export-delta",
+            "--cursor",
+            cursor.to_str().unwrap(),
+            "--max-events",
+            "100",
+        ])
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let mut exported_commits: Vec<String> = exported
+        .iter()
+        .filter(|row| row["op"] == "events_append")
+        .flat_map(|row| row["events"].as_array().into_iter().flatten())
+        .filter(|event| event["role"] == "tool_result")
+        .flat_map(|event| event["commits"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    exported_commits.sort();
+    assert_eq!(exported_commits, commits);
+}
+
+#[test]
+fn session_commits_pairs_across_incremental_sync_and_ignores_nonzero_exit() {
+    let fixture = Fixture::new();
+    let path = fixture.path(ROLLOUT);
+    let part1 = vec![
+        json!({"type":"session_meta","timestamp":"2026-12-06T21:00:00Z","payload":{"id":"sample-codex","cwd":"/work/sample","timestamp":"2026-12-06T21:00:00Z"}}),
+        json!({"type":"response_item","timestamp":"2026-12-06T21:00:01Z","payload":{"type":"function_call","name":"exec_command","call_id":"ok-commit","arguments":"{\"cmd\":\"git -C /work/sample commit -m 'ok'\"}"}}),
+        json!({"type":"response_item","timestamp":"2026-12-06T21:00:02Z","payload":{"type":"function_call","name":"exec_command","call_id":"bad-exit","arguments":"{\"cmd\":\"git commit -m 'bad'\"}"}}),
+        json!({"type":"response_item","timestamp":"2026-12-06T21:00:03Z","payload":{"type":"function_call","name":"exec_command","call_id":"non-commit","arguments":"{\"cmd\":\"git log -1\"}"}}),
+    ];
+    let part2 = vec![
+        json!({"type":"event_msg","timestamp":"2026-12-06T21:00:04Z","payload":{"type":"item_completed","item":{"type":"CommandExecution","call_id":"ok-commit","aggregated_output":"[main 9876543abcdef] Incremental commit\n 1 file changed","exit_code":0,"duration_ms":50,"status":"completed"}}}),
+        json!({"type":"event_msg","timestamp":"2026-12-06T21:00:05Z","payload":{"type":"item_completed","item":{"type":"CommandExecution","call_id":"bad-exit","aggregated_output":"[main badcafe] Nonzero exit","exit_code":1,"duration_ms":50,"status":"failed"}}}),
+        json!({"type":"event_msg","timestamp":"2026-12-06T21:00:06Z","payload":{"type":"item_completed","item":{"type":"CommandExecution","call_id":"non-commit","aggregated_output":"[main 1122334] Log line","exit_code":0,"duration_ms":10,"status":"completed"}}}),
+    ];
+    lines(&path, &part1, false);
+    assert_eq!(fixture.sync()["changed"], 1);
+    let con = fixture.db();
+    let before: i64 = con
+        .query_row("SELECT count(*) FROM session_commits", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(before, 0);
+    lines(&path, &part2, true);
+    assert_eq!(fixture.sync()["changed"], 1);
+    let after: Vec<String> = con
+        .prepare("SELECT sha FROM session_commits ORDER BY sha")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(after, vec!["9876543abcdef".to_owned()]);
+}
+
+#[test]
+fn session_commits_supports_exec_dedupes_completions_and_skips_unfinished_and_dry_run() {
+    let fixture = Fixture::new();
+    let path = fixture.path(ROLLOUT);
+    let part1 = vec![
+        json!({"type":"session_meta","timestamp":"2026-12-06T22:00:00Z","payload":{"id":"codex-edge","cwd":"/work/sample","timestamp":"2026-12-06T22:00:00Z"}}),
+        json!({"type":"response_item","timestamp":"2026-12-06T22:00:01Z","payload":{"type":"custom_tool_call","name":"exec","call_id":"exec-ok","input":"const result = await tools.exec_command({cmd: \"git commit -m 'synthetic'\"});"}}),
+        json!({"type":"response_item","timestamp":"2026-12-06T22:00:02Z","payload":{"type":"custom_tool_call_output","call_id":"exec-ok","output":"Process exited with code 0\n[main 1234567abcdef] Exec commit\n 1 file changed"}}),
+        json!({"type":"response_item","timestamp":"2026-12-06T22:00:03Z","payload":{"type":"function_call","name":"exec_command","call_id":"structured-fail","arguments":"{\"cmd\":\"git commit -m 'fail'\"}"}}),
+        json!({"type":"response_item","timestamp":"2026-12-06T22:00:04Z","payload":{"type":"function_call_output","call_id":"structured-fail","output":{"output":"[main bad1111] Failed","exit_code":1}}}),
+        json!({"type":"response_item","timestamp":"2026-12-06T22:00:05Z","payload":{"type":"function_call","name":"exec_command","call_id":"still-running","arguments":"{\"cmd\":\"git commit -m 'wait'\"}"}}),
+        json!({"type":"response_item","timestamp":"2026-12-06T22:00:06Z","payload":{"type":"function_call_output","call_id":"still-running","output":"Chunk ID: c1\nWall time: 1s\nProcess running with session ID 9\nOutput:\n[main bad2222] Pending"}}),
+        json!({"type":"response_item","timestamp":"2026-12-06T22:00:07Z","payload":{"type":"function_call","name":"exec_command","call_id":"dry-run","arguments":"{\"cmd\":\"git commit --dry-run -m 'x' && echo '[main bad3333] dry'\"}"}}),
+        json!({"type":"response_item","timestamp":"2026-12-06T22:00:08Z","payload":{"type":"function_call_output","call_id":"dry-run","output":"Process exited with code 0\n[main bad3333] dry"}}),
+        json!({"type":"response_item","timestamp":"2026-12-06T22:00:09Z","payload":{"type":"function_call","name":"exec_command","call_id":"dupe-call","arguments":"{\"cmd\":\"git commit -m 'dupe'\"}"}}),
+        json!({"type":"response_item","timestamp":"2026-12-06T22:00:10Z","payload":{"type":"function_call_output","call_id":"dupe-call","output":"Process exited with code 0\n[main aaaabbbbcccc] First result"}}),
+        json!({"type":"response_item","timestamp":"2026-12-06T22:00:10Z","payload":{"type":"function_call","name":"exec_command","call_id":"running-spoof","arguments":"{\"cmd\":\"git commit -m 'spoof'\"}"}}),
+        json!({"type":"response_item","timestamp":"2026-12-06T22:00:11Z","payload":{"type":"function_call_output","call_id":"running-spoof","output":"Chunk ID: r1\nProcess running with session ID 9\nOutput:\nProcess exited with code 0\n[main bad4444] Spoofed exit"}}),
+        json!({"type":"response_item","timestamp":"2026-12-06T22:00:12Z","payload":{"type":"function_call","name":"exec_command","call_id":"chunk-subject","arguments":"{\"cmd\":\"git commit -m 'Fix Chunk ID: parser'\"}"}}),
+        json!({"type":"response_item","timestamp":"2026-12-06T22:00:13Z","payload":{"type":"function_call_output","call_id":"chunk-subject","output":"[main 777788889999] Fix Chunk ID: parser\n 1 file changed"}}),
+        json!({"type":"response_item","timestamp":"2026-12-06T22:00:14Z","payload":{"type":"function_call","name":"exec_command","call_id":"cancelled-call","arguments":"{\"cmd\":\"git commit -m 'cancel'\"}"}}),
+        json!({"type":"event_msg","timestamp":"2026-12-06T22:00:15Z","payload":{"type":"item_completed","item":{"type":"CommandExecution","call_id":"cancelled-call","aggregated_output":"[main bad5555] Cancelled","status":"cancelled"}}}),
+        json!({"type":"response_item","timestamp":"2026-12-06T22:00:16Z","payload":{"type":"function_call","name":"exec_command","call_id":"cp-skip","arguments":"{\"cmd\":\"git cherry-pick --skip\"}"}}),
+        json!({"type":"response_item","timestamp":"2026-12-06T22:00:17Z","payload":{"type":"function_call_output","call_id":"cp-skip","output":"[main 555566667777] Cherry-pick skipped onto next commit"}}),
+        json!({"type":"response_item","timestamp":"2026-12-06T22:00:18Z","payload":{"type":"function_call","name":"exec_command","call_id":"cp-sign-nocommit","arguments":"{\"cmd\":\"git cherry-pick -S --no-commit deadbee\"}"}}),
+        json!({"type":"response_item","timestamp":"2026-12-06T22:00:19Z","payload":{"type":"function_call_output","call_id":"cp-sign-nocommit","output":"[main bad6666] Not committed"}}),
+        json!({"type":"response_item","timestamp":"2026-12-06T22:00:20Z","payload":{"type":"function_call","name":"exec_command","call_id":"shared-prefix","arguments":"{\"cmd\":\"git commit -m 'prefix'\"}"}}),
+        json!({"type":"response_item","timestamp":"2026-12-06T22:00:21Z","payload":{"type":"function_call_output","call_id":"shared-prefix","output":"[main aaaaaaa] First prefix"}}),
+        json!({"type":"response_item","timestamp":"2026-12-06T22:00:21Z","payload":{"type":"function_call","name":"exec_command","call_id":"cmd-still-subject","arguments":"{\"cmd\":\"git commit -m 'still'\"}"}}),
+        json!({"type":"response_item","timestamp":"2026-12-06T22:00:22Z","payload":{"type":"function_call_output","call_id":"cmd-still-subject","output":"Process exited with code 0\nCommand is still running\n[main 333344445555] ok"}}),
+        json!({"type":"response_item","timestamp":"2026-12-06T22:00:22Z","payload":{"type":"function_call","name":"exec_command","call_id":"exit1-subject","arguments":"{\"cmd\":\"git commit -m 'Process exited with code 1'\"}"}}),
+        json!({"type":"response_item","timestamp":"2026-12-06T22:00:23Z","payload":{"type":"function_call_output","call_id":"exit1-subject","output":"Chunk ID: x\nWall time: 1s\nProcess exited with code 0\nOutput:\n[main 444455556666] Process exited with code 1"}}),
+    ];
+    let part2 = vec![
+        json!({"type":"event_msg","timestamp":"2026-12-06T22:00:22Z","payload":{"type":"item_completed","item":{"type":"CommandExecution","call_id":"dupe-call","aggregated_output":"[main aaaabbbbcccc] Duplicate completion","exit_code":0,"duration_ms":20,"status":"completed"}}}),
+        json!({"type":"event_msg","timestamp":"2026-12-06T22:00:23Z","payload":{"type":"item_completed","item":{"type":"CommandExecution","call_id":"shared-prefix","aggregated_output":"[main aaaaaaa1111] Longer one\n[main aaaaaaa2222] Longer two","exit_code":0,"duration_ms":20,"status":"completed"}}}),
+    ];
+    lines(&path, &part1, false);
+    assert_eq!(fixture.sync()["changed"], 1);
+    lines(&path, &part2, true);
+    assert_eq!(fixture.sync()["changed"], 1);
+
+    let con = fixture.db();
+    let commits: Vec<String> = con
+        .prepare("SELECT sha FROM session_commits ORDER BY sha")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        commits,
+        vec![
+            "1234567abcdef".to_owned(),
+            "333344445555".to_owned(),
+            "444455556666".to_owned(),
+            "555566667777".to_owned(),
+            "777788889999".to_owned(),
+            "aaaaaaa".to_owned(),
+            "aaaaaaa1111".to_owned(),
+            "aaaaaaa2222".to_owned(),
+            "aaaabbbbcccc".to_owned(),
+        ]
+    );
+
+    let cursor = fixture.path("edge-cursor.json");
+    let exported: Vec<Value> = fixture
+        .ok(&[
+            "export-delta",
+            "--cursor",
+            cursor.to_str().unwrap(),
+            "--max-events",
+            "100",
+        ])
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let mut exported_commits: Vec<String> = exported
+        .iter()
+        .filter(|row| row["op"] == "events_append")
+        .flat_map(|row| row["events"].as_array().into_iter().flatten())
+        .flat_map(|event| event["commits"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    exported_commits.sort();
+    assert_eq!(exported_commits, commits);
+}

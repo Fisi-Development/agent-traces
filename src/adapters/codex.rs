@@ -536,7 +536,17 @@ pub(crate) fn codex_event(rec: &Value) -> Option<Event> {
                 Some(e)
             }
             "function_call_output" | "custom_tool_call_output" | "local_shell_call_output" => {
-                let mut output = p["output"].clone();
+                let raw = p["output"].clone();
+                let parsed_str = raw
+                    .as_str()
+                    .and_then(|raw_str| serde_json::from_str::<Value>(raw_str).ok())
+                    .filter(Value::is_object);
+                let obj = if raw.is_object() {
+                    Some(raw.clone())
+                } else {
+                    parsed_str
+                };
+                let mut output = raw;
                 if output.is_object() {
                     output = db::or(
                         &output["output"],
@@ -564,11 +574,52 @@ pub(crate) fn codex_event(rec: &Value) -> Option<Event> {
                 static ERROR_RE: std::sync::LazyLock<regex::Regex> =
                     std::sync::LazyLock::new(|| {
                         regex::Regex::new(
-                            r#""exit_code":\s*[1-9]|Process exited with code [1-9]|^error"#,
+                            r#""exit_code":\s*-?[1-9]|Process exited with code -?[1-9]|^error"#,
                         )
                         .unwrap()
                     });
-                e.error = ERROR_RE.is_match(&first);
+                let structured_exit = p["exit_code"]
+                    .as_i64()
+                    .or_else(|| p["exitCode"].as_i64())
+                    .or_else(|| {
+                        obj.as_ref().and_then(|o| {
+                            o["exit_code"]
+                                .as_i64()
+                                .or_else(|| o["exitCode"].as_i64())
+                                .or_else(|| o["metadata"]["exit_code"].as_i64())
+                                .or_else(|| o["metadata"]["exitCode"].as_i64())
+                        })
+                    });
+                let (header_exit, header_running) = parse_runner_header(&e.text);
+                e.exit_code = structured_exit.or(header_exit);
+                let status = [
+                    s(p, "status"),
+                    obj.as_ref().map_or("", |o| s(o, "status")),
+                    obj.as_ref().map_or("", |o| s(&o["metadata"], "status")),
+                ]
+                .into_iter()
+                .find(|st| !st.is_empty())
+                .unwrap_or("");
+                let structured_error = truth(&p["is_error"])
+                    || truth(&p["isError"])
+                    || obj.as_ref().is_some_and(|o| {
+                        truth(&o["is_error"])
+                            || truth(&o["isError"])
+                            || truth(&o["error"])
+                            || truth(&o["metadata"]["is_error"])
+                            || truth(&o["metadata"]["isError"])
+                    });
+                e.incomplete = status_is_incomplete(status)
+                    || truth(&p["running"])
+                    || obj.as_ref().is_some_and(|o| {
+                        truth(&o["running"])
+                            || o.get("completed").and_then(Value::as_bool) == Some(false)
+                    })
+                    || (structured_exit.is_none() && header_running);
+                e.error = e.exit_code.is_some_and(|code| code != 0)
+                    || status_is_error(status)
+                    || structured_error
+                    || (e.exit_code.is_none() && ERROR_RE.is_match(&first));
                 e.tool_use_id = opt_s(p, "call_id");
                 Some(e)
             }
@@ -600,6 +651,69 @@ pub(crate) fn codex_event(rec: &Value) -> Option<Event> {
         _ => None,
     }
 }
+fn status_is_incomplete(status: &str) -> bool {
+    matches!(
+        status,
+        "running" | "in_progress" | "pending" | "queued" | "starting" | "waiting"
+    )
+}
+
+fn status_is_error(status: &str) -> bool {
+    matches!(
+        status,
+        "failed"
+            | "error"
+            | "declined"
+            | "cancelled"
+            | "canceled"
+            | "timeout"
+            | "timed_out"
+            | "interrupted"
+            | "aborted"
+    )
+}
+
+fn parse_runner_header(text: &str) -> (Option<i64>, bool) {
+    let mut exit_code = None;
+    let mut saw_chunk_id = false;
+    let mut running = false;
+    for line in text.lines() {
+        if line == "Output:" {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix("Process exited with code ") {
+            let code_tok = rest.split_whitespace().next().unwrap_or("");
+            if let Ok(code) = code_tok.parse::<i64>() {
+                exit_code = Some(code);
+                break;
+            }
+        }
+        if line.starts_with("Process running with session ID ")
+            || line.starts_with("Command is still running")
+            || line.starts_with("Command still running")
+        {
+            running = true;
+            break;
+        }
+        if line.starts_with("Chunk ID: ") {
+            saw_chunk_id = true;
+            continue;
+        }
+        if line.starts_with("Wall time: ")
+            || line.starts_with("Original token count: ")
+            || line.starts_with("Total output lines: ")
+        {
+            continue;
+        }
+        break;
+    }
+    if running {
+        (None, true)
+    } else {
+        (exit_code, saw_chunk_id && exit_code.is_none())
+    }
+}
+
 /// The completion is a standalone record. Parsing after a watermark does not
 /// need to recover an earlier call from the rollout.
 pub(crate) fn completed_event(record: &Value) -> Option<Event> {
@@ -649,8 +763,12 @@ pub(crate) fn completed_event(record: &Value) -> Option<Event> {
         .as_i64()
         .or_else(|| item["durationMs"].as_i64())
         .or_else(|| payload["duration_ms"].as_i64());
+    let status = s(item, "status");
+    event.incomplete = status_is_incomplete(status)
+        || truth(&item["running"])
+        || item.get("completed").and_then(Value::as_bool) == Some(false);
     event.error = event.exit_code.is_some_and(|code| code != 0)
-        || matches!(s(item, "status"), "failed" | "error" | "declined")
+        || status_is_error(status)
         || truth(&item["is_error"])
         || truth(&item["isError"])
         || truth(&item["error"])
@@ -681,7 +799,38 @@ mod tests {
         assert_eq!(e.role, "notice");
         let e=codex_event(&json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c","output":{"output":"Process exited with code 2"}}})).unwrap();
         assert!(e.error);
+        assert_eq!(e.exit_code, Some(2));
+        assert!(!e.incomplete);
         assert_eq!(e.tool_use_id.as_deref(), Some("c"));
+        let e=codex_event(&json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c2","output":{"output":"[main bad1111] x","exit_code":1}}})).unwrap();
+        assert!(e.error);
+        assert_eq!(e.exit_code, Some(1));
+        assert!(!e.incomplete);
+        let e=codex_event(&json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c3","output":{"output":"[main bad2222] x","metadata":{"exit_code":1}}}})).unwrap();
+        assert!(e.error);
+        assert_eq!(e.exit_code, Some(1));
+        let e=codex_event(&json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c4","output":"Chunk ID: c4\nWall time: 1s\nProcess running with session ID 9\nOutput:\n[main bad3333] x"}})).unwrap();
+        assert!(!e.error);
+        assert!(e.incomplete);
+        let e=codex_event(&json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c5","output":{"output":"[main bad4444] x","status":"running"}}})).unwrap();
+        assert!(e.incomplete);
+        let e=codex_event(&json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c6","output":"Chunk ID: c6\nWall time: 1s\nProcess running with session ID 9\nOutput:\nProcess exited with code 0\n[main bad5555] x"}})).unwrap();
+        assert!(e.incomplete);
+        assert_eq!(e.exit_code, None);
+        let e=codex_event(&json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c7","output":"[main good111] Fix Chunk ID: parser\n 1 file changed"}})).unwrap();
+        assert!(!e.incomplete);
+        assert!(!e.error);
+        assert_eq!(e.exit_code, None);
+        let c=completed_event(&json!({"type":"event_msg","timestamp":"2026-12-06T22:00:00Z","payload":{"type":"item_completed","item":{"type":"CommandExecution","call_id":"c8","aggregated_output":"[main bad6666] x","status":"cancelled"}}})).unwrap();
+        assert!(c.error);
+        let e=codex_event(&json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c9","output":"Process exited with code 0\nCommand is still running\n[main good222] ok"}})).unwrap();
+        assert_eq!(e.exit_code, Some(0));
+        assert!(!e.incomplete);
+        assert!(!e.error);
+        let e=codex_event(&json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c10","output":"Chunk ID: x\nWall time: 1s\nProcess exited with code 0\nOutput:\n[main good333] Process exited with code 1"}})).unwrap();
+        assert_eq!(e.exit_code, Some(0));
+        assert!(!e.incomplete);
+        assert!(!e.error);
     }
 }
 

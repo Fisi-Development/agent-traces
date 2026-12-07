@@ -24,6 +24,8 @@ pub struct Event {
     #[serde(skip)]
     pub exit_code: Option<i64>,
     #[serde(skip)]
+    pub incomplete: bool,
+    #[serde(skip)]
     pub completed: bool,
     #[serde(skip)]
     pub duration_ms: Option<i64>,

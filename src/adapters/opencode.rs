@@ -342,7 +342,13 @@ fn block_events(
                 e.duration_ms = parse_ts(&b["time"]["completed"])
                     .zip(parse_ts(&b["time"]["start"]))
                     .map(|(end, start)| (end - start).num_milliseconds());
-                e.error = s(state, "status") == "error" || truth(&error);
+                e.incomplete = matches!(
+                    s(state, "status"),
+                    "running" | "in_progress" | "pending" | "queued" | "starting" | "waiting"
+                );
+                e.error = s(state, "status") == "error"
+                    || truth(&error)
+                    || e.exit_code.is_some_and(|code| code != 0);
                 out.push(e);
             }
         }

@@ -10,14 +10,18 @@ use crate::{
     util::{iso, opt_s, parse_ts, s},
 };
 use anyhow::{Context as _, Result, bail, ensure};
+use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    iter::Peekable,
     path::{Path, PathBuf},
+    str::Chars,
+    sync::LazyLock,
     time::{Duration, UNIX_EPOCH},
 };
 
@@ -292,6 +296,599 @@ fn input_evidence(event: &mut Event) {
     }
 }
 
+fn is_shell_tool(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "bash"
+            | "shell"
+            | "exec_command"
+            | "shell_command"
+            | "local_shell"
+            | "local_shell_call"
+            | "run_command"
+            | "run_terminal_cmd"
+            | "terminal"
+    )
+}
+
+fn shell_tool_commits(tool_name: &str, raw_input: &str) -> bool {
+    if tool_name.eq_ignore_ascii_case("exec") {
+        return match serde_json::from_str::<Value>(raw_input) {
+            Ok(Value::Object(map)) => object_command_commits(&Value::Object(map)),
+            Ok(Value::String(script)) => crate::evidence::exec_command(&script)
+                .is_some_and(|cmd| shell_command_creates_commit(&cmd, 0)),
+            Ok(_) => false,
+            Err(_) => crate::evidence::exec_command(raw_input)
+                .is_some_and(|cmd| shell_command_creates_commit(&cmd, 0)),
+        };
+    }
+    if !is_shell_tool(tool_name) {
+        return false;
+    }
+    match serde_json::from_str::<Value>(raw_input) {
+        Ok(Value::Object(map)) => object_command_commits(&Value::Object(map)),
+        Ok(Value::String(text)) => shell_command_creates_commit(&text, 0),
+        Ok(Value::Array(items)) => argv_creates_commit(&items, 0),
+        Ok(_) => false,
+        Err(_) => shell_command_creates_commit(raw_input, 0),
+    }
+}
+
+fn object_command_commits(value: &Value) -> bool {
+    for key in ["command", "cmd", "CommandLine", "command_line", "script"] {
+        match value.get(key) {
+            Some(Value::String(text)) => return shell_command_creates_commit(text, 0),
+            Some(Value::Array(items)) => return argv_creates_commit(items, 0),
+            _ => {}
+        }
+    }
+    if let Some(action) = value.get("action").filter(|v| v.is_object()) {
+        return object_command_commits(action);
+    }
+    false
+}
+
+fn argv_creates_commit(items: &[Value], depth: usize) -> bool {
+    let tokens: Vec<String> = items
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    segment_creates_commit(&tokens, depth)
+}
+
+fn shell_command_creates_commit(command: &str, depth: usize) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    let mut segments = Vec::new();
+    let mut chars = command.chars().peekable();
+    scan_shell(&mut chars, false, &mut segments, 0);
+    segments
+        .iter()
+        .any(|segment| segment_creates_commit(segment, depth))
+}
+
+fn read_backtick(chars: &mut Peekable<Chars<'_>>) -> String {
+    let mut inner = String::new();
+    while let Some(ch) = chars.next() {
+        if ch == '`' {
+            break;
+        }
+        if ch == '\\'
+            && let Some(escaped) = chars.next()
+        {
+            if !matches!(escaped, '`' | '\\' | '$') {
+                inner.push('\\');
+            }
+            inner.push(escaped);
+            continue;
+        }
+        inner.push(ch);
+    }
+    inner
+}
+
+fn read_heredoc_delim(chars: &mut Peekable<Chars<'_>>) -> Option<(String, bool)> {
+    let strip_tabs = if chars.peek() == Some(&'-') {
+        chars.next();
+        true
+    } else {
+        false
+    };
+    while matches!(chars.peek(), Some(' ' | '\t')) {
+        chars.next();
+    }
+    let mut delim = String::new();
+    let mut quote = None;
+    while let Some(&c) = chars.peek() {
+        if let Some(q) = quote {
+            chars.next();
+            if c == q {
+                quote = None;
+            } else {
+                delim.push(c);
+            }
+        } else if c == '\'' || c == '"' {
+            chars.next();
+            quote = Some(c);
+        } else if c == '\\' {
+            chars.next();
+            if let Some(escaped) = chars.next()
+                && escaped != '\n'
+            {
+                delim.push(escaped);
+            }
+        } else if c.is_whitespace() || matches!(c, ';' | '&' | '|' | '<' | '>' | '(' | ')') {
+            break;
+        } else {
+            chars.next();
+            delim.push(c);
+        }
+    }
+    (!delim.is_empty()).then_some((delim, strip_tabs))
+}
+
+fn skip_heredocs(chars: &mut Peekable<Chars<'_>>, heredocs: &mut Vec<(String, bool)>) {
+    for (delim, strip_tabs) in heredocs.drain(..) {
+        loop {
+            let mut line = String::new();
+            let mut saw_newline = false;
+            for ch in chars.by_ref() {
+                if ch == '\n' {
+                    saw_newline = true;
+                    break;
+                }
+                line.push(ch);
+            }
+            let trimmed = line.strip_suffix('\r').unwrap_or(&line);
+            let candidate = if strip_tabs {
+                trimmed.trim_start_matches('\t')
+            } else {
+                trimmed
+            };
+            if candidate == delim || !saw_newline {
+                break;
+            }
+        }
+    }
+}
+
+fn scan_shell(
+    chars: &mut Peekable<Chars<'_>>,
+    stop_on_rparen: bool,
+    segments: &mut Vec<Vec<String>>,
+    nest: usize,
+) {
+    let mut tokens = Vec::new();
+    let mut token = String::new();
+    let mut active = false;
+    let mut heredocs: Vec<(String, bool)> = Vec::new();
+    let flush_token = |token: &mut String, active: &mut bool, tokens: &mut Vec<String>| {
+        if *active {
+            tokens.push(std::mem::take(token));
+            *active = false;
+        }
+    };
+    let flush_segment = |tokens: &mut Vec<String>, segments: &mut Vec<Vec<String>>| {
+        if !tokens.is_empty() {
+            segments.push(std::mem::take(tokens));
+        }
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            ')' if stop_on_rparen => {
+                flush_token(&mut token, &mut active, &mut tokens);
+                flush_segment(&mut tokens, segments);
+                return;
+            }
+            '(' if stop_on_rparen => {
+                flush_token(&mut token, &mut active, &mut tokens);
+                flush_segment(&mut tokens, segments);
+                if nest < 8 {
+                    scan_shell(chars, true, segments, nest + 1);
+                }
+            }
+            '(' | ')' => {
+                flush_token(&mut token, &mut active, &mut tokens);
+                flush_segment(&mut tokens, segments);
+            }
+            '$' if chars.peek() == Some(&'(') => {
+                chars.next();
+                active = true;
+                if nest < 8 {
+                    scan_shell(chars, true, segments, nest + 1);
+                }
+            }
+            '`' => {
+                active = true;
+                let inner = read_backtick(chars);
+                if nest < 8 {
+                    let mut sub = inner.chars().peekable();
+                    scan_shell(&mut sub, false, segments, nest + 1);
+                }
+            }
+            '\'' => {
+                active = true;
+                for ch in chars.by_ref() {
+                    if ch == '\'' {
+                        break;
+                    }
+                    token.push(ch);
+                }
+            }
+            '"' => {
+                active = true;
+                while let Some(ch) = chars.next() {
+                    match ch {
+                        '"' => break,
+                        '\\' => {
+                            if let Some(escaped) = chars.next()
+                                && escaped != '\n'
+                            {
+                                token.push(escaped);
+                            }
+                        }
+                        '$' if chars.peek() == Some(&'(') => {
+                            chars.next();
+                            if nest < 8 {
+                                scan_shell(chars, true, segments, nest + 1);
+                            }
+                        }
+                        '`' => {
+                            let inner = read_backtick(chars);
+                            if nest < 8 {
+                                let mut sub = inner.chars().peekable();
+                                scan_shell(&mut sub, false, segments, nest + 1);
+                            }
+                        }
+                        other => token.push(other),
+                    }
+                }
+            }
+            '\\' => {
+                if let Some(escaped) = chars.next()
+                    && escaped != '\n'
+                {
+                    token.push(escaped);
+                    active = true;
+                }
+            }
+            '#' if !active => {
+                while let Some(&next) = chars.peek() {
+                    if next == '\n' {
+                        break;
+                    }
+                    chars.next();
+                }
+            }
+            '<' => {
+                if chars.peek() == Some(&'<') {
+                    chars.next();
+                    if chars.peek() == Some(&'<') {
+                        chars.next();
+                        flush_token(&mut token, &mut active, &mut tokens);
+                    } else {
+                        flush_token(&mut token, &mut active, &mut tokens);
+                        if let Some(spec) = read_heredoc_delim(chars) {
+                            heredocs.push(spec);
+                        }
+                    }
+                } else {
+                    flush_token(&mut token, &mut active, &mut tokens);
+                }
+            }
+            '>' => {
+                if active && token.bytes().all(|b| b.is_ascii_digit()) {
+                    token.clear();
+                    active = false;
+                } else {
+                    flush_token(&mut token, &mut active, &mut tokens);
+                }
+                if chars.peek() == Some(&'&') {
+                    chars.next();
+                    while chars
+                        .peek()
+                        .is_some_and(|ch| ch.is_ascii_digit() || *ch == '-')
+                    {
+                        chars.next();
+                    }
+                } else if matches!(chars.peek(), Some('>' | '|')) {
+                    chars.next();
+                }
+            }
+            ';' | '&' | '|' | '\n' => {
+                flush_token(&mut token, &mut active, &mut tokens);
+                flush_segment(&mut tokens, segments);
+                if (c == '&' && chars.peek() == Some(&'&'))
+                    || (c == '|' && matches!(chars.peek(), Some('|' | '&')))
+                {
+                    chars.next();
+                } else if c == '\n' && !heredocs.is_empty() {
+                    skip_heredocs(chars, &mut heredocs);
+                }
+            }
+            c if c.is_whitespace() => {
+                flush_token(&mut token, &mut active, &mut tokens);
+            }
+            other => {
+                token.push(other);
+                active = true;
+            }
+        }
+    }
+    flush_token(&mut token, &mut active, &mut tokens);
+    flush_segment(&mut tokens, segments);
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    token.split_once('=').is_some_and(|(key, _)| {
+        key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+fn command_basename(token: &str) -> &str {
+    let name = token.rsplit(['/', '\\']).next().unwrap_or(token);
+    name.strip_suffix(".exe")
+        .or_else(|| name.strip_suffix(".EXE"))
+        .unwrap_or(name)
+}
+
+fn segment_creates_commit(tokens: &[String], depth: usize) -> bool {
+    let mut i = 0;
+    loop {
+        let Some(tok) = tokens.get(i).map(String::as_str) else {
+            return false;
+        };
+        if is_env_assignment(tok)
+            || matches!(
+                tok,
+                "if" | "then"
+                    | "elif"
+                    | "else"
+                    | "do"
+                    | "while"
+                    | "until"
+                    | "!"
+                    | "{"
+                    | "time"
+                    | "command"
+                    | "builtin"
+                    | "nohup"
+            )
+        {
+            i += 1;
+            continue;
+        }
+        if command_basename(tok) == "env" {
+            i += 1;
+            while let Some(arg) = tokens.get(i).map(String::as_str) {
+                if matches!(arg, "-u" | "--unset" | "-C" | "--chdir") {
+                    i += 2;
+                } else if arg == "--" {
+                    i += 1;
+                    break;
+                } else if arg.starts_with('-') || is_env_assignment(arg) {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        break;
+    }
+    let Some(cmd) = tokens.get(i).map(|t| command_basename(t)) else {
+        return false;
+    };
+    if cmd.eq_ignore_ascii_case("git") {
+        return git_subcommand_creates_commit(&tokens[i + 1..]);
+    }
+    if matches!(cmd, "bash" | "sh" | "zsh" | "dash" | "ksh") {
+        let mut j = i + 1;
+        while let Some(arg) = tokens.get(j).map(String::as_str) {
+            if arg == "--" {
+                break;
+            }
+            if matches!(arg, "-o" | "+o") {
+                j += 2;
+                continue;
+            }
+            if arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('c') {
+                if let Some(script) = tokens.get(j + 1) {
+                    return shell_command_creates_commit(script, depth + 1);
+                }
+                break;
+            }
+            if !arg.starts_with('-') {
+                break;
+            }
+            j += 1;
+        }
+    } else if cmd.eq_ignore_ascii_case("pwsh") || cmd.eq_ignore_ascii_case("powershell") {
+        let mut j = i + 1;
+        while let Some(arg) = tokens.get(j).map(String::as_str) {
+            if arg.eq_ignore_ascii_case("-c") || arg.eq_ignore_ascii_case("-command") {
+                if let Some(script) = tokens.get(j + 1) {
+                    return shell_command_creates_commit(script, depth + 1);
+                }
+                break;
+            }
+            j += 1;
+        }
+    } else if cmd.eq_ignore_ascii_case("cmd") {
+        let mut j = i + 1;
+        while let Some(arg) = tokens.get(j).map(String::as_str) {
+            if arg.eq_ignore_ascii_case("/c") {
+                if let Some(script) = tokens.get(j + 1) {
+                    return shell_command_creates_commit(script, depth + 1);
+                }
+                break;
+            }
+            j += 1;
+        }
+    }
+    false
+}
+
+fn git_subcommand_creates_commit(args: &[String]) -> bool {
+    let mut i = 0;
+    while let Some(arg) = args.get(i).map(String::as_str) {
+        if matches!(
+            arg,
+            "-C" | "-c"
+                | "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--super-prefix"
+                | "--config-env"
+        ) {
+            if i + 1 >= args.len() {
+                return false;
+            }
+            i += 2;
+        } else if arg.starts_with("-C")
+            || arg.starts_with("-c")
+            || arg.starts_with("--git-dir=")
+            || arg.starts_with("--work-tree=")
+            || arg.starts_with("--namespace=")
+            || arg.starts_with("--super-prefix=")
+            || arg.starts_with("--config-env=")
+            || arg.starts_with("--exec-path=")
+            || matches!(
+                arg,
+                "-p" | "--paginate"
+                    | "-P"
+                    | "--no-pager"
+                    | "--no-replace-objects"
+                    | "--bare"
+                    | "--literal-pathspecs"
+                    | "--glob-pathspecs"
+                    | "--noglob-pathspecs"
+                    | "--icase-pathspecs"
+                    | "--no-optional-locks"
+                    | "--no-lazy-fetch"
+                    | "--no-advice"
+            )
+        {
+            i += 1;
+        } else if arg.starts_with('-') {
+            return false;
+        } else {
+            return match arg {
+                "commit" => !commit_is_dry_run(&args[i + 1..]),
+                "merge" | "cherry-pick" | "revert" | "am" => {
+                    !non_committing_git_flags(arg, &args[i + 1..])
+                }
+                _ => false,
+            };
+        }
+    }
+    false
+}
+
+fn commit_is_dry_run(args: &[String]) -> bool {
+    let mut j = 0;
+    while let Some(arg) = args.get(j).map(String::as_str) {
+        if arg == "--" {
+            break;
+        }
+        if matches!(
+            arg,
+            "-m" | "--message"
+                | "-F"
+                | "--file"
+                | "-C"
+                | "--reuse-message"
+                | "-c"
+                | "--reedit-message"
+                | "--fixup"
+                | "--squash"
+                | "-t"
+                | "--template"
+                | "--author"
+                | "--date"
+                | "--cleanup"
+                | "--trailer"
+                | "--pathspec-from-file"
+        ) {
+            j += 2;
+            continue;
+        }
+        if matches!(
+            arg,
+            "--dry-run" | "--short" | "--porcelain" | "--long" | "-h" | "--help"
+        ) {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
+fn non_committing_git_flags(subcommand: &str, args: &[String]) -> bool {
+    let mut j = 0;
+    while let Some(arg) = args.get(j).map(String::as_str) {
+        if arg == "--" {
+            break;
+        }
+        let takes_value = match subcommand {
+            "merge" => matches!(
+                arg,
+                "-m" | "-F"
+                    | "--file"
+                    | "-s"
+                    | "--strategy"
+                    | "-X"
+                    | "--strategy-option"
+                    | "--cleanup"
+                    | "--into-name"
+            ),
+            "cherry-pick" | "revert" => matches!(
+                arg,
+                "-m" | "--mainline" | "--strategy" | "-X" | "--strategy-option" | "--cleanup"
+            ),
+            "am" => matches!(
+                arg,
+                "--whitespace"
+                    | "--directory"
+                    | "--exclude"
+                    | "--include"
+                    | "--patch-format"
+                    | "--quoted-cr"
+                    | "--empty"
+            ),
+            _ => false,
+        };
+        if takes_value {
+            j += 2;
+            continue;
+        }
+        if matches!(arg, "--no-commit" | "--abort" | "--quit" | "-h" | "--help")
+            || (matches!(subcommand, "cherry-pick" | "revert") && arg == "-n")
+        {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
+fn extract_commit_shas(text: &str) -> Vec<String> {
+    static COMMIT_LINE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\[(?:detached HEAD|[^\]\s]+)(?: \(root-commit\))? ([0-9a-fA-F]{7,40})\]")
+            .unwrap()
+    });
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if let Some(caps) = COMMIT_LINE.captures(line) {
+            out.push(caps[1].to_ascii_lowercase());
+        }
+    }
+    out
+}
+
 struct SessionWriter<'a> {
     tx: &'a Transaction<'a>,
     host: &'a str,
@@ -304,9 +901,55 @@ struct SessionWriter<'a> {
     cumulative_tokens: Option<[u64; 2]>,
     metadata_copies: CopySet,
     seq: i64,
+    append: bool,
+    commit_tool_calls: HashMap<String, bool>,
 }
 
 impl SessionWriter<'_> {
+    fn is_commit_tool_call(&mut self, call_id: &str) -> Result<bool> {
+        if let Some(&creates_commit) = self.commit_tool_calls.get(call_id) {
+            return Ok(creates_commit);
+        }
+        if !self.append {
+            return Ok(false);
+        }
+        let found: Option<(Option<String>, Option<String>)> = self
+            .tx
+            .prepare_cached(
+                "SELECT tool_name,tool_input FROM events
+                 WHERE session_id=?1 AND host=?2 AND tool_use_id=?3 AND role='tool_use'
+                 ORDER BY seq DESC LIMIT 1",
+            )?
+            .query_row(params![self.session_id, self.host, call_id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?;
+        let creates_commit = found
+            .and_then(|(name, input)| name.zip(input))
+            .is_some_and(|(name, input)| shell_tool_commits(&name, &input));
+        self.commit_tool_calls
+            .insert(call_id.to_owned(), creates_commit);
+        Ok(creates_commit)
+    }
+
+    fn call_has_commit(&self, call_id: &str, sha: &str) -> Result<bool> {
+        let found: Option<i64> = self
+            .tx
+            .prepare_cached(
+                "SELECT 1 FROM events e
+                 JOIN session_commits c ON c.event_key = e.event_key
+                 WHERE e.session_id = ?1 AND e.host = ?2 AND e.tool_use_id = ?3
+                   AND (c.sha = ?4
+                        OR (length(c.sha) IN (40, 64) AND length(?4) < length(c.sha) AND substr(c.sha, 1, length(?4)) = ?4))
+                 LIMIT 1",
+            )?
+            .query_row(params![self.session_id, self.host, call_id, sha], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        Ok(found.is_some())
+    }
+
     fn record(&mut self, mut event: Event, native: &str, block: usize) -> Result<()> {
         input_evidence(&mut event);
         let key = event_key(self.harness, self.source_key, native, block);
@@ -321,19 +964,35 @@ impl SessionWriter<'_> {
             role
         };
         let ts = event.ts.map(iso).unwrap_or_else(|| self.started.to_owned());
+        let call_id = event.tool_use_id.or(event.id);
+        let tool_input = event.input.as_ref().map(|input| {
+            input
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| input.to_string())
+        });
         let inserted = self.tx.prepare_cached(
             "INSERT INTO events(event_key,session_id,host,seq,ts,role,kind,tool_name,tool_use_id,is_error,exit_code,duration_ms,model,phase,text,tool_input,blob_omitted,scope)
              VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING"
-        )?.execute(params![key,self.session_id,self.host,self.seq,ts,role,kind,event.name,event.tool_use_id.or(event.id),
+        )?.execute(params![key,self.session_id,self.host,self.seq,ts,role,kind,event.name,call_id,
             event.error,event.exit_code,event.duration_ms,event.model,event.phase,event.text,
-            event.input.as_ref().map(|input| input.as_str().map(str::to_owned).unwrap_or_else(|| input.to_string())),
-            event.blob_omitted,self.scope])?;
+            tool_input,event.blob_omitted,self.scope])?;
         if inserted == 0 {
             return Ok(());
         }
         self.seq += 1;
         self.counts[0] = self.counts[0].saturating_add(event.input_tokens);
         self.counts[1] = self.counts[1].saturating_add(event.output_tokens);
+        if role == "tool_use"
+            && let Some(id) = call_id.as_deref().filter(|id| !id.is_empty())
+        {
+            let creates_commit = event
+                .name
+                .as_deref()
+                .zip(tool_input.as_deref())
+                .is_some_and(|(name, input)| shell_tool_commits(name, input));
+            self.commit_tool_calls.insert(id.to_owned(), creates_commit);
+        }
         for (path, op) in event.files {
             self.tx
                 .prepare_cached("INSERT OR IGNORE INTO session_files VALUES(?,?,?,?,?)")?
@@ -350,14 +1009,42 @@ impl SessionWriter<'_> {
                     path.unwrap_or_default()
                 ])?;
         }
+        let mut git_sha = None;
         if let Some(git) = &event.git
             && let Some(commit) = opt_s(&git["commit"], "sha")
-            && matches!(commit.len(), 40 | 64)
+            && (7..=64).contains(&commit.len())
             && commit.bytes().all(|c| c.is_ascii_hexdigit())
         {
-            self.tx
-                .prepare_cached("INSERT OR IGNORE INTO session_commits VALUES(?,?,?,?)")?
-                .execute(params![key, self.session_id, self.scope, commit])?;
+            let normalized = commit.to_ascii_lowercase();
+            let already_linked = match call_id.as_deref().filter(|id| !id.is_empty()) {
+                Some(id) => self.call_has_commit(id, &normalized)?,
+                None => false,
+            };
+            if !already_linked {
+                self.tx
+                    .prepare_cached("INSERT OR IGNORE INTO session_commits VALUES(?,?,?,?)")?
+                    .execute(params![key, self.session_id, self.scope, &normalized])?;
+            }
+            git_sha = Some(normalized);
+        }
+        if role == "tool_result"
+            && !event.error
+            && !event.incomplete
+            && event.exit_code.unwrap_or(0) == 0
+            && let Some(id) = call_id.as_deref().filter(|id| !id.is_empty())
+            && self.is_commit_tool_call(id)?
+        {
+            for sha in extract_commit_shas(&event.text) {
+                if git_sha.as_deref().is_some_and(|full| {
+                    full == sha || (matches!(full.len(), 40 | 64) && full.starts_with(&sha))
+                }) || self.call_has_commit(id, &sha)?
+                {
+                    continue;
+                }
+                self.tx
+                    .prepare_cached("INSERT OR IGNORE INTO session_commits VALUES(?,?,?,?)")?
+                    .execute(params![key, self.session_id, self.scope, sha])?;
+            }
         }
         Ok(())
     }
@@ -632,6 +1319,8 @@ fn sync_session(
             copies
         },
         seq,
+        append,
+        commit_tool_calls: HashMap::new(),
     };
     let mut mark = Watermark {
         mode: mode.into(),
@@ -999,4 +1688,143 @@ fn repo_root(cwd: &str) -> Option<String> {
         .find(|path| path.join(".git").exists())
         .and_then(Path::file_name)
         .map(|name| name.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_commit_detection_handles_flags_chains_and_subshells() {
+        for (tool, input) in [
+            ("Bash", r#"{"command":"git commit -m 'init'"}"#),
+            (
+                "bash",
+                r#"{"command":"git -C /work/sample commit -m 'msg'"}"#,
+            ),
+            (
+                "exec_command",
+                r#"{"cmd":"git -c user.name=Bot commit -m 'x'"}"#,
+            ),
+            (
+                "shell",
+                r#"{"command":"git --git-dir=/repo/.git --work-tree=/repo commit -m 'x'"}"#,
+            ),
+            (
+                "shell",
+                r#"{"command":"git --git-dir /repo/.git --work-tree /repo merge feature"}"#,
+            ),
+            (
+                "Bash",
+                r#"{"command":"git add . && git commit -m 'chained'"}"#,
+            ),
+            (
+                "Bash",
+                r#"{"command":"cd /work/sample; git cherry-pick deadbee"}"#,
+            ),
+            (
+                "Bash",
+                r#"{"command":"git revert --no-edit deadbee || true"}"#,
+            ),
+            ("Bash", r#"{"command":"git am patch.mbox | cat"}"#),
+            (
+                "Bash",
+                r#"{"command":"(cd /work/sample && git commit -m 'sub')"}"#,
+            ),
+            (
+                "run_command",
+                r#"{"CommandLine":"GIT_AUTHOR_NAME=Bot git commit -m \"$(cat <<'EOF'\nFix (case)\nEOF\n)\""}"#,
+            ),
+            (
+                "local_shell_call",
+                r#"{"type":"exec","command":["bash","-lc","git -C /work/sample commit -m ok"]}"#,
+            ),
+            (
+                "local_shell_call",
+                r#"{"command":["git","commit","-m","direct-argv"]}"#,
+            ),
+            (
+                "Bash",
+                r#"{"command":"OUT=$(git commit -m 'sub') && echo \"$OUT\""}"#,
+            ),
+            (
+                "exec",
+                r#"const result = await tools.exec_command({cmd: "git commit -m 'synthetic'"});"#,
+            ),
+            ("exec", r#"{"cmd":"git commit -m 't3-exec'"}"#),
+            ("Bash", r#"{"command":"git commit -m '--dry-run'"}"#),
+            ("Bash", r#"{"command":"git cherry-pick --skip"}"#),
+        ] {
+            assert!(shell_tool_commits(tool, input), "{tool}: {input}");
+        }
+    }
+
+    #[test]
+    fn shell_commit_detection_rejects_non_commit_commands() {
+        for (tool, input) in [
+            ("Bash", r#"{"command":"git status"}"#),
+            ("Bash", r#"{"command":"git log -n 5 --oneline"}"#),
+            ("Bash", r#"{"command":"echo '[main deadbeef] fake'"}"#),
+            ("Bash", r#"{"command":"echo \"git commit -m fake\""}"#),
+            (
+                "Bash",
+                r#"{"command":"echo \"$(printf \"a; git commit -m fake\")\""}"#,
+            ),
+            (
+                "Bash",
+                r#"{"command":"cat <<'EOF'\ngit commit -m fake\nEOF\necho '[main deadbeef]'"}"#,
+            ),
+            (
+                "Bash",
+                r##"{"command":"# git commit -m fake\necho '[main deadbeef]'"}"##,
+            ),
+            ("Read", r#"{"command":"git commit -m 'wrong-tool'"}"#),
+            ("exec_command", r#"{"cmd":"git diff HEAD~1"}"#),
+            ("Bash", r#"{"command":"git -C"}"#),
+            (
+                "Bash",
+                r#"{"command":"git commit --dry-run -m 'x' && echo '[main deadbeef] fake'"}"#,
+            ),
+            ("Bash", r#"{"command":"git commit --short"}"#),
+            ("Bash", r#"{"command":"git merge --no-commit feature"}"#),
+            ("Bash", r#"{"command":"git cherry-pick -n deadbee"}"#),
+            (
+                "Bash",
+                r#"{"command":"git cherry-pick -S --no-commit deadbee"}"#,
+            ),
+            (
+                "Bash",
+                r#"{"command":"git cherry-pick -s --no-commit deadbee"}"#,
+            ),
+            (
+                "exec",
+                r#"const r = await tools.exec_command({cmd: "git status"});"#,
+            ),
+        ] {
+            assert!(!shell_tool_commits(tool, input), "{tool}: {input}");
+        }
+    }
+
+    #[test]
+    fn commit_summary_parser_extracts_and_lowercases_shas() {
+        assert_eq!(
+            extract_commit_shas("[main 59470C061D23] Fix session commits\n 1 file changed\n"),
+            vec!["59470c061d23"]
+        );
+        assert_eq!(
+            extract_commit_shas("[main (root-commit) A1B2C3D] Initial commit\r\n"),
+            vec!["a1b2c3d"]
+        );
+        assert_eq!(
+            extract_commit_shas("[detached HEAD 0123456789ABCDEF] Detached\n"),
+            vec!["0123456789abcdef"]
+        );
+        assert_eq!(
+            extract_commit_shas("Output:\n[feat/a deadbee] One\n[feat/a cafebab] Two\n"),
+            vec!["deadbee", "cafebab"]
+        );
+        assert!(extract_commit_shas("[main 123456] Too short").is_empty());
+        assert!(extract_commit_shas("  [main deadbeef] Indented line").is_empty());
+        assert!(extract_commit_shas(&format!("[main {}] Too long", "a".repeat(41))).is_empty());
+    }
 }

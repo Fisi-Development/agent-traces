@@ -432,7 +432,7 @@ fn call_shell(event: &Event) -> Shell {
 
 /// Tokenize the limited JavaScript surface we can inspect without executing it.
 /// Literal strings and comments stay opaque, so quoted examples cannot be calls.
-fn exec_command(script: &str) -> Option<String> {
+pub(crate) fn exec_command(script: &str) -> Option<String> {
     let mut tokens: Vec<(String, bool)> = Vec::new();
     let mut chars = script.char_indices().peekable();
     while let Some((start, c)) = chars.next() {
