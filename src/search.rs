@@ -275,10 +275,17 @@ fn sql_candidates(
     };
     let parts =
         !part_types.is_empty() && crate::storage::sqlite::table_exists(&con, "session_part")?;
+    // A tool call's name and input are separate JSON fields of one row (an inline
+    // `session_message` block or a `session_part`), so a tool scope splits the term.
+    let tools = spans_tool_fields(roles);
     for (i, term) in terms.iter().enumerate() {
         // After the first term, only sessions that held every earlier term can matter.
         let (only, only_args) = only_ids("session_id", if i == 0 { within } else { Some(&ids) });
-        let (cond, term_args) = sql_term("data", term);
+        let (cond, term_args) = if tools {
+            tool_term(&["data"], term)
+        } else {
+            sql_term("data", term)
+        };
         let mut args = only_args.clone();
         args.extend(types.iter().map(|t| t.to_string()));
         args.extend(term_args.iter().cloned());
@@ -354,7 +361,7 @@ fn t3_candidates(
     if roles.contains(&"assistant") {
         msg_roles.push("assistant".to_owned());
     }
-    let tool_rows = roles.iter().any(|r| matches!(*r, "tool" | "result"));
+    let tool_rows = spans_tool_fields(roles);
     // The scorer counts a thread that holds every term across its events, so each
     // term finds its threads in any eligible row, and the threads are intersected,
     // as OpenCode's sessions are.
@@ -419,24 +426,36 @@ fn sql_term(column: &str, term: &str) -> (String, Vec<String>) {
         (held, vec![term.to_owned()])
     }
 }
-/// The condition under which a tool row may hold `term` across `columns`. A tool
-/// event's text joins its name and its input with a space (`util::event_text`), and the
-/// two can come from different columns (T3 v1 `summary`) or different JSON fields, so
-/// a term with spaces may span them: each of its words must be in some column. Only
-/// the longest few distinct words are checked, which keeps a superset and keeps a
-/// long phrase under SQLite's expression depth limit; the scorer checks the phrase.
-fn tool_term(columns: &[&str], term: &str) -> (String, Vec<String>) {
+/// Whether the scope reads tool events, whose text a raw row or line does not hold
+/// in one piece (see `tool_words`).
+fn spans_tool_fields(roles: &[&str]) -> bool {
+    roles.iter().any(|r| matches!(*r, "tool" | "result"))
+}
+/// What a raw tool row or line must hold for its tool event to hold `term`, longest
+/// first. A tool event's text joins its name and its input with a space
+/// (`util::event_text`) and renders an object input with `": "` and `", "`, while the
+/// raw row keeps the name and the input in separate fields (or T3 v1 columns) written
+/// without those spaces. So a term with whitespace may span them, and each of its
+/// words is looked for instead. Only the longest few distinct words are kept, which
+/// keeps a superset and keeps a long phrase under SQLite's expression depth limit;
+/// the scorer checks the phrase. A term that is only whitespace stays whole.
+fn tool_words(term: &str) -> Vec<&str> {
     const MAX_WORDS: usize = 8;
     let mut words: Vec<&str> = term.split_whitespace().collect();
-    if words.len() < 2 {
+    if words.is_empty() {
         words = vec![term];
     }
     words.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
     words.dedup();
     words.truncate(MAX_WORDS);
+    words
+}
+/// The condition under which a tool row may hold `term` across `columns`: each of its
+/// `tool_words` is in some column.
+fn tool_term(columns: &[&str], term: &str) -> (String, Vec<String>) {
     let mut conds = Vec::new();
     let mut args = Vec::new();
-    for word in words {
+    for word in tool_words(term) {
         let mut any = Vec::new();
         for column in columns {
             let (cond, more) = sql_term(column, word);
@@ -728,12 +747,21 @@ pub fn prefilter_candidates_multi(
     if queries.iter().all(Vec::is_empty) {
         return Ok(candidates);
     }
+    // A file holds a tool event's term when it holds each of the term's tool words.
+    let tools = spans_tool_fields(scope);
     let patterns = queries
         .iter()
         .map(|terms| {
             terms
                 .iter()
-                .map(|t| term_pattern(t))
+                .flat_map(|t| {
+                    if tools {
+                        tool_words(t)
+                    } else {
+                        vec![t.as_str()]
+                    }
+                })
+                .map(term_pattern)
                 .collect::<std::result::Result<Vec<_>, _>>()
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -856,6 +884,13 @@ pub fn search_candidates(
     }
     let scope = roles(&options.scope)?;
     let lows: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
+    // The record reader keeps a line that holds any needle. A tool event's line holds
+    // each of its term's tool words, so the longest is enough.
+    let needles: Vec<String> = if spans_tool_fields(scope) {
+        lows.iter().map(|t| tool_words(t)[0].to_owned()).collect()
+    } else {
+        lows.clone()
+    };
     let mut df = vec![0usize; lows.len()];
     let mut n_docs = 0usize;
     let mut total_len = 0usize;
@@ -874,7 +909,7 @@ pub fn search_candidates(
             .and_then(|d| d.events(ctx, s(&row, "path")));
         let events: Box<dyn Iterator<Item = crate::model::Event>> = match served {
             Some(events) => Box::new(events.into_iter()),
-            None => match ad.events(ctx, &row, Some(&lows)) {
+            None => match ad.events(ctx, &row, Some(&needles)) {
                 Ok(e) => e,
                 Err(e) => {
                     ctx.diagnostic(
@@ -1685,7 +1720,6 @@ mod sql_tests {
             );
         }
     }
-
     /// The scorer lowercases decoded text, so the SQL prefilter must keep a thread
     /// whose raw JSON holds a term only in escaped form (a quote or backslash) or in
     /// another case of a non-ASCII letter, which SQLite LIKE does not fold.

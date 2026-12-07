@@ -178,3 +178,52 @@ fn find_matches_json_escaped_and_non_ascii_case_terms() {
         ["ses-esc"]
     );
 }
+
+/// A tool event's text is its name, a space and its input rendered with `": "` and `", "`
+/// (`util::event_text`); the row keeps the name and the input in separate JSON fields
+/// written without those spaces. A term spanning them was in the event text and in no
+/// raw row, so the prefilter once dropped the session before the scorer saw it.
+#[test]
+fn find_matches_tool_terms_spanning_name_and_input() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join(".local/share/opencode/opencode.db");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let con = Connection::open(&path).unwrap();
+    con.execute_batch(
+        "PRAGMA journal_mode=WAL;\
+         CREATE TABLE session_v2(id TEXT,parent_id TEXT,directory TEXT,title TEXT,model TEXT,agent TEXT,time_created INTEGER,time_updated INTEGER,time_archived INTEGER);\
+         CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,seq INTEGER,time_created INTEGER,time_updated INTEGER,data TEXT);\
+         CREATE TABLE session_part(message_id TEXT,session_id TEXT,ordinal INTEGER,type TEXT,call_id TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);\
+         INSERT INTO session_v2 VALUES('ses-part',NULL,'/fixture','Part','{}','build',1793707200000,1793707200000,NULL);\
+         INSERT INTO session_v2 VALUES('ses-inline',NULL,'/fixture','Inline','{}','build',1793707200000,1793707200000,NULL);\
+         INSERT INTO session_v2 VALUES('ses-decoy',NULL,'/fixture','Decoy','{}','build',1793707200000,1793707200000,NULL);\
+         INSERT INTO session_message VALUES('m1','ses-part','assistant',1,1793707200000,1793707200000,'{\"content\":[]}');",
+    )
+    .unwrap();
+    let tool = |name: &str, command: &str| serde_json::json!({"type":"tool","id":"c1","name":name,"state":{"status":"completed","input":{"command":command},"content":[{"type":"text","text":"done"}]}});
+    con.execute(
+        "INSERT INTO session_part VALUES('m1','ses-part',0,'tool','c1',1793707200000,1793707200000,?1)",
+        [tool("shell", "ls -la").to_string()],
+    )
+    .unwrap();
+    let inline = serde_json::json!({"content":[tool("shell", "ls -la")]});
+    con.execute(
+        "INSERT INTO session_message VALUES('m2','ses-inline','assistant',1,1793707200000,1793707200000,?1)",
+        [inline.to_string()],
+    )
+    .unwrap();
+    // Every word of the term, but in two tool calls: the scorer drops it.
+    let decoy = serde_json::json!({"content":[tool("shell", "pwd"), tool("read", "ls -la")]});
+    con.execute(
+        "INSERT INTO session_message VALUES('m3','ses-decoy','assistant',1,1793707200000,1793707200000,?1)",
+        [decoy.to_string()],
+    )
+    .unwrap();
+    drop(con);
+    let xdg = Path::new("");
+    for scope in ["tools", "all"] {
+        let mut got = find_in(home.path(), xdg, scope, &["shell {\"command\": \"ls"]);
+        got.sort();
+        assert_eq!(got, ["ses-inline", "ses-part"], "{scope}");
+    }
+}

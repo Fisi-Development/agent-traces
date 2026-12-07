@@ -1509,3 +1509,52 @@ fn where_counts_antigravity_pb_conversations_without_jsonl() {
         out.stdout
     );
 }
+
+#[test]
+fn the_raw_scan_finds_a_tool_term_spanning_name_and_input() {
+    // A tool event's text is its name, a space and its input (`util::event_text`), an
+    // object input rendered with `": "`; the raw line keeps the name and the input in
+    // separate JSON fields with no such spaces. The file filter and the record reader
+    // once looked for the whole term on the line and dropped the session.
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path();
+    let tool_use = |name: &str, command: &str| {
+        json!({"type":"assistant","uuid":format!("t-{name}-{command}"),"cwd":"/w","timestamp":"2026-10-01T09:01:00Z",
+               "message":{"model":"m","content":[{"type":"tool_use","id":"t1","name":name,"input":{"command":command}}]}})
+    };
+    claude(
+        home,
+        C1,
+        &[user(0, "plain prompt"), tool_use("Bash", "ls -la")],
+    );
+    // Every word of the term, but in two tool calls: the scorer drops it.
+    claude(
+        home,
+        C2,
+        &[
+            user(0, "decoy"),
+            tool_use("Bash", "pwd"),
+            tool_use("Read", "ls"),
+        ],
+    );
+    codex(
+        home,
+        X1,
+        &[
+            json!({"type":"response_item","timestamp":"2026-10-01T09:01:30Z",
+                 "payload":{"type":"custom_tool_call","call_id":"x1","name":"apply_patch","input":"*** Begin Patch\n"}}),
+        ],
+    );
+    for (term, want) in [
+        ("bash {\"command\": \"ls", C1),
+        ("apply_patch *** begin", X1),
+    ] {
+        for scope in ["tools", "all"] {
+            let ids = run(home, &["find", term, "--in", scope, "--ids"]).stdout;
+            assert!(
+                ids.contains(want) && !ids.contains(C2),
+                "{term} in {scope}: {ids}"
+            );
+        }
+    }
+}
