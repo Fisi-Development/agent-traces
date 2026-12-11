@@ -63,7 +63,7 @@
   },
   {
     "name": "traces_search",
-    "description": "Full-text search (simple dictionary). Ranks the newest 200 matches, so common words stay fast.",
+    "description": "Full-text search. Central ranks up to 2,000 recent global event matches or 200 session or document matches. Local sorts by recency.",
     "inputSchema": {
       "type": "object",
       "properties": {
