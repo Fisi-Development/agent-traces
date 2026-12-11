@@ -54,7 +54,15 @@ pub fn roles(scope: &str) -> Result<&'static [&'static str]> {
         "assistant" => &["assistant"],
         "tools" => &["tool"],
         "results" => &["result"],
-        "all" => &["prompt", "command", "assistant", "tool", "result", "system"],
+        "all" => &[
+            "prompt",
+            "command",
+            "assistant",
+            "tool",
+            "result",
+            "system",
+            "notice",
+        ],
         _ => bail!("unknown search scope: {scope}"),
     })
 }

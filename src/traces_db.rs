@@ -898,6 +898,7 @@ struct SessionWriter<'a> {
     metadata_copies: CopySet,
     seq: i64,
     append: bool,
+    unparsed_deliveries: i64,
     commit_tool_calls: HashMap<String, bool>,
 }
 
@@ -1068,10 +1069,12 @@ fn stream_lines(
     ctx: &Context,
     writer: &mut SessionWriter<'_>,
     mut reader: Box<dyn BufRead>,
+    full_steps: Option<&Path>,
     mut mark: Watermark,
     mut window: Vec<u8>,
     metadata_copies: &mut CopySet,
 ) -> Result<Watermark> {
+    let mut step_cache = None;
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -1094,12 +1097,20 @@ fn stream_lines(
                         writer.cumulative_tokens = Some([input, output]);
                     }
                 }
+                if writer.harness == "claude" && claude::unparsed_delivery(&record) {
+                    writer.unparsed_deliveries += 1;
+                }
                 let id = if writer.harness == "claude" {
                     opt_s(&record, "uuid")
                 } else {
                     opt_s(&record, "id")
                 };
                 let native = id.unwrap_or_else(|| format!("byte:{offset}"));
+                let record = if full_steps.is_some() {
+                    antigravity::expand_step(ctx, full_steps, &mut step_cache, record)
+                } else {
+                    record
+                };
                 let events = record_events(
                     writer.harness,
                     record,
@@ -1187,6 +1198,26 @@ fn latest_source(row: &Session, real: Option<&Path>) -> Result<String> {
     Ok(sha256_hex(version.to_string().as_bytes()))
 }
 
+fn delivery_gaps(con: &Connection, host: &str, seen: &HashSet<String>) -> Result<i64> {
+    let mut query = con
+        .prepare("SELECT key, CAST(value AS INTEGER) FROM meta WHERE key GLOB 'delivery_gap:*'")?;
+    let counters = query
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?
+        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+    if counters.is_empty() {
+        return Ok(0);
+    }
+    Ok(seen
+        .iter()
+        .filter_map(|id| {
+            let id = crate::scrub::scrub(id);
+            counters.get(&format!("delivery_gap:{host}:{id}"))
+        })
+        .sum())
+}
+
 fn sync_session(
     ctx: &Context,
     tx: &Transaction<'_>,
@@ -1223,7 +1254,18 @@ fn sync_session(
     } else {
         "sqlite"
     };
+    let full_steps = (harness == "antigravity")
+        .then(|| antigravity::full_transcript(&source))
+        .flatten();
     let version = latest_source(row, transcript.as_deref().filter(|_| mode == "compressed"))?;
+    let revision = match (harness, full_steps.as_deref()) {
+        ("claude", _) => claude::PARSER_REVISION.to_owned(),
+        ("antigravity", Some(full)) => {
+            format!("expanded:{}:", latest_source(&Value::Null, Some(full))?)
+        }
+        _ => String::new(),
+    };
+    let version = format!("{revision}{version}");
     let previous: Option<String> = tx
         .query_row(
             "SELECT source_key FROM session_hosts WHERE session_id=? AND host=?",
@@ -1253,6 +1295,11 @@ fn sync_session(
         && !full
         && !scope_changed
         && old.mode == mode
+        && old
+            .version
+            .rsplit_once(':')
+            .map_or("", |(prefix, _)| prefix)
+            == revision.trim_end_matches(':')
     {
         if let Some(file) = &mut file {
             let size = file.metadata()?.len();
@@ -1311,6 +1358,7 @@ fn sync_session(
         },
         seq,
         append,
+        unparsed_deliveries: 0,
         commit_tool_calls: HashMap::new(),
     };
     let mut mark = Watermark {
@@ -1333,6 +1381,7 @@ fn sync_session(
             ctx,
             &mut writer,
             Box::new(BufReader::with_capacity(128 * 1024, file)),
+            full_steps.as_deref(),
             mark,
             window,
             &mut metadata_copies,
@@ -1342,6 +1391,7 @@ fn sync_session(
             ctx,
             &mut writer,
             jsonl::open(transcript.as_ref().unwrap())?,
+            full_steps.as_deref(),
             mark,
             Vec::new(),
             &mut metadata_copies,
@@ -1408,6 +1458,15 @@ fn sync_session(
                 || prior[index].saturating_add(clamp(writer.counts[index])),
                 clamp,
             );
+    }
+    if harness == "claude" {
+        let counter = format!("delivery_gap:{host}:{session_id}");
+        if !append {
+            tx.execute("DELETE FROM meta WHERE key=?", [&counter])?;
+        }
+        if writer.unparsed_deliveries > 0 {
+            tx.execute("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=meta.value+excluded.value",params![counter,writer.unparsed_deliveries])?;
+        }
     }
     tx.execute("INSERT INTO watermarks VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_key)
         DO UPDATE SET mode=excluded.mode,byte_offset=excluded.byte_offset,tail_hash=excluded.tail_hash,
@@ -1650,17 +1709,23 @@ pub fn sync(ctx: &Context, db: Option<&Path>, config: Option<&Path>, full: bool)
             }
         }
         let diagnostics = ctx.diagnostics.borrow().len() - diagnostics_start;
-        let status = if failed > 0 || diagnostics > 0 {
+        let gaps: i64 = if harness == "claude" {
+            delivery_gaps(&con, &machine, &seen)?
+        } else {
+            0
+        };
+        let status = if failed > 0 || diagnostics > 0 || gaps > 0 {
             "partial"
         } else if seen.is_empty() {
             "empty"
         } else {
             "read"
         };
-        coverage.insert(
-            harness,
-            json!({"status":status,"sessions":seen.len(),"failed":failed}),
-        );
+        let mut stats = json!({"status":status,"sessions":seen.len(),"failed":failed});
+        if harness == "claude" {
+            stats["unparsed_deliveries"] = json!(gaps);
+        }
+        coverage.insert(harness, stats);
     }
     ctx.normalized_sync.set(false);
     con.execute(

@@ -349,10 +349,16 @@ impl Index {
         // A compressed rollout cannot be read from an offset. Different Antigravity
         // modes keep a cached compact transcript from standing in for a full one.
         let compressed = jsonl::is_compressed(&real);
-        let mode = if compressed {
-            "full"
+        let mode = if harness == "claude" {
+            format!(
+                "{}{}",
+                claude::PARSER_REVISION,
+                if compressed { "full" } else { "append" }
+            )
+        } else if compressed {
+            "full".to_owned()
         } else {
-            mode_for(harness, full.is_some())
+            mode_for(harness, full.is_some()).to_owned()
         };
         let before = Self::stored(&self.conn, key)?;
         if before
@@ -376,6 +382,7 @@ impl Index {
             None => (0, true),
             Some(b)
                 if b.mode == mode
+                    && !compressed
                     && mode != "full"
                     && size > b.size
                     && size > b.offset
@@ -888,6 +895,39 @@ mod tests {
 
     fn memory_index() -> Index {
         Index::init(Connection::open_in_memory().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn unchanged_legacy_claude_index_requires_reparse() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let key = path.to_str().unwrap();
+        std::fs::write(&path,json!({"type":"attachment","attachment":{"type":"queued_command","prompt":"delivered"}}).to_string()).unwrap();
+        let mut index = memory_index();
+        assert_eq!(
+            index.refresh("claude", key, &path, true).unwrap(),
+            Status::Refreshed
+        );
+        index
+            .conn
+            .execute("UPDATE files SET mode='append'", [])
+            .unwrap();
+        assert_eq!(
+            index.refresh("claude", key, &path, false).unwrap(),
+            Status::Skipped
+        );
+        assert_eq!(
+            index.refresh("claude", key, &path, true).unwrap(),
+            Status::Refreshed
+        );
+        assert_eq!(
+            index.events_of(&Context::from_env(), key).unwrap()[0].text,
+            "delivered"
+        );
+        assert_eq!(
+            index.refresh("claude", key, &path, true).unwrap(),
+            Status::Current
+        );
     }
 
     #[test]

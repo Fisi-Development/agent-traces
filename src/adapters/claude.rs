@@ -590,6 +590,69 @@ fn hook_call_id(raw: &str) -> Option<String> {
     (!rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
         .then(|| id.to_owned())
 }
+pub(crate) const PARSER_REVISION: &str = "claude-queued-v1:";
+
+fn delivered_command(r: &Value) -> Option<Event> {
+    let a = &r["attachment"];
+    let text = match &a["prompt"] {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| match s(part, "type") {
+                "text" => part["text"].as_str(),
+                "image" => Some("[image]"),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    if text.trim().is_empty() {
+        return None;
+    }
+    let ts = parse_ts(&r["timestamp"]).or_else(|| parse_ts(&a["timestamp"]));
+    if truth(&a["isMeta"])
+        || truth(&r["isMeta"])
+        || s(a, "commandMode") == "task-notification"
+        || matches!(s(&a["origin"], "kind"), "peer" | "task-notification")
+        || s(a, "promptSource") == "system"
+    {
+        return Some(Event::new("notice", text, ts));
+    }
+    let (role, body) = match s(a, "commandMode") {
+        "" | "prompt" => classify_claude_text(&text, r),
+        "bash" => (
+            "command".into(),
+            format!("!{}", text.trim_start_matches('!')),
+        ),
+        _ => return Some(Event::new("notice", text, ts)),
+    };
+    let mut event = Event::new(&role, body, ts);
+    if role == "prompt" || role == "command" {
+        event.user_turn = Some((
+            if role == "prompt" {
+                event.text.clone()
+            } else {
+                text
+            },
+            role != "prompt",
+        ));
+    }
+    Some(event)
+}
+
+pub(crate) fn unparsed_delivery(r: &Value) -> bool {
+    let a = &r["attachment"];
+    if s(r, "type") != "attachment" {
+        return false;
+    }
+    match s(a, "type") {
+        "queued_command" => delivered_command(r).is_none(),
+        "prompt_snapshot" | "hook_additional_context" => false,
+        _ => a.get("prompt").is_some() || a.get("commandMode").is_some(),
+    }
+}
+
 pub(crate) fn record_events(r: &Value) -> Vec<Event> {
     let ts = parse_ts(&r["timestamp"]);
     let mut out = vec![];
@@ -767,6 +830,9 @@ pub(crate) fn record_events(r: &Value) -> Vec<Event> {
                 }
             }
         }
+        "attachment" if s(&r["attachment"], "type") == "queued_command" => {
+            out.extend(delivered_command(r));
+        }
         // Hook output the model saw: a hook's additionalContext, recorded as
         // an attachment with its hook name and, for tool hooks, the call it
         // fired on. The same text reaches the request as a system blob, but
@@ -802,6 +868,48 @@ pub(crate) fn record_events(r: &Value) -> Vec<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_delivery_distinguishes_steers_from_notifications() {
+        let mut record = json!({"type":"attachment","timestamp":"2026-01-02T12:00:00Z","attachment":{
+            "type":"queued_command","commandMode":"prompt","prompt":[{"type":"text","text":"change direction"},{"type":"image","data":"hidden"}],"timestamp":"2026-01-01T00:00:00Z"}});
+        let e = record_events(&record).pop().unwrap();
+        assert_eq!(e.role, "prompt");
+        assert_eq!(e.text, "change direction\n[image]");
+        assert_eq!(e.ts, parse_ts(&record["timestamp"]));
+        assert_eq!(e.user_turn, Some((e.text, false)));
+        for extra in [
+            json!({"isMeta":true}),
+            json!({"origin":{"kind":"peer"}}),
+            json!({"commandMode":"task-notification"}),
+        ] {
+            let mut notice = record.clone();
+            notice["attachment"]
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let e = record_events(&notice).pop().unwrap();
+            assert_eq!(e.role, "notice");
+            assert!(e.user_turn.is_none());
+        }
+        record["attachment"]["prompt"] = json!("echo example");
+        record["attachment"]["commandMode"] = json!("bash");
+        let bash = record_events(&record).pop().unwrap();
+        assert_eq!(bash.role, "command");
+        assert_eq!(bash.text, "!echo example");
+        record["attachment"]["commandMode"] = json!("new-machine-mode");
+        let unknown = record_events(&record).pop().unwrap();
+        assert_eq!(unknown.role, "notice");
+        assert!(unknown.user_turn.is_none());
+        record["attachment"]["prompt"] = json!({"unknown":"opaque"});
+        assert!(unparsed_delivery(&record));
+        assert!(record_events(&record).is_empty());
+        for kind in ["file", "dynamic_skill", "nested_memory", "edited_text_file"] {
+            let other = json!({"type":"attachment","attachment":{"type":kind,"content":"private"}});
+            assert!(record_events(&other).is_empty());
+            assert!(!unparsed_delivery(&other));
+        }
+    }
 
     #[test]
     fn save_cache_writes_the_cache_file_without_leaving_a_temp() {

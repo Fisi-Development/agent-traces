@@ -129,6 +129,43 @@ fn fts_integrity(con: &Connection) {
 }
 
 #[test]
+fn antigravity_sync_expands_only_matching_truncated_steps() {
+    let fixture = Fixture::new();
+    let logs = fixture.path(".gemini/antigravity-cli/brain/sample/.system_generated/logs");
+    let compact = logs.join("transcript.jsonl");
+    let full = logs.join("transcript_full.jsonl");
+    let prompt = json!({"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT",
+        "created_at":"2026-12-06T21:00:00Z","content":"compactword","truncated_fields":["content"]});
+    let reply = json!({"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL",
+        "created_at":"2026-12-06T21:00:01Z","content":"otherword","truncated_fields":["content"]});
+    lines(&compact, &[prompt.clone(), reply.clone()], false);
+    fixture.sync();
+    let con = fixture.db();
+    let before = events(&con);
+    assert_eq!(before.len(), 2);
+    let mut expanded = prompt;
+    expanded["content"] = json!("expandedword");
+    expanded["truncated_fields"] = json!([]);
+    let mut stale = reply;
+    stale["created_at"] = json!("2026-12-05T21:00:01Z");
+    stale["content"] = json!("staleword");
+    lines(&full, &[expanded, stale], false);
+    assert_eq!(fixture.sync()["changed"], 1);
+    let after = events(&con);
+    assert_eq!(after.len(), 2);
+    assert_eq!(after[0].0, before[0].0);
+    assert_eq!(after[0].1, "prompt");
+    assert_eq!(after[0].2, "expandedword");
+    assert_eq!(after[1], before[1]);
+    assert_eq!(matches(&con, "compactword"), 0);
+    assert_eq!(matches(&con, "expandedword"), 1);
+    assert_eq!(fixture.sync()["changed"], 0);
+    fs::remove_file(full).unwrap();
+    assert_eq!(fixture.sync()["changed"], 1);
+    assert_eq!(events(&con), before);
+}
+
+#[test]
 fn codex_split_parse_every_boundary_and_rewrite() {
     let records = codex_records();
     let full = Fixture::new();
@@ -920,4 +957,94 @@ fn session_commits_supports_exec_dedupes_completions_and_skips_unfinished_and_dr
         .collect();
     exported_commits.sort();
     assert_eq!(exported_commits, commits);
+}
+
+#[test]
+fn queued_delivery_repairs_unchanged_history_and_flags_unknown_shapes() {
+    let fixture = Fixture::new();
+    let path = fixture.path(".claude/projects/sample/delivery.jsonl");
+    let rows = [
+        json!({"type":"user","uuid":"one","timestamp":"2026-01-01T01:00:00Z","cwd":"/sample","message":{"content":"start"}}),
+        json!({"type":"queue-operation","operation":"enqueue","content":"pending"}),
+        json!({"type":"attachment","uuid":"two","timestamp":"2026-01-01T01:00:02Z","attachment":{"type":"queued_command","prompt":"deliveredsteer","commandMode":"prompt"}}),
+        json!({"type":"attachment","uuid":"three","timestamp":"2026-01-01T01:00:03Z","attachment":{"type":"queued_command","prompt":"completionword","commandMode":"task-notification"}}),
+    ];
+    lines(&path, &rows, false);
+    assert_eq!(fixture.sync()["changed"], 1);
+    let db = fixture.db();
+    let expected = events(&db);
+    assert_eq!(expected.len(), 3);
+    assert_eq!(expected[1].1, "prompt");
+    assert_eq!(expected[1].2, "deliveredsteer");
+    assert_eq!(expected[2].1, "notice");
+    assert_eq!(expected[2].2, "completionword");
+    assert_eq!(matches(&db, "completionword"), 1);
+    assert!(
+        fixture
+            .ok(&["find", "completionword", "--in", "all", "--json"])
+            .contains("delivery")
+    );
+    db.execute_batch(
+        "DELETE FROM events WHERE text!='start'; UPDATE watermarks SET source_version='legacy';",
+    )
+    .unwrap();
+    assert_eq!(fixture.sync()["changed"], 1);
+    assert_eq!(events(&db), expected);
+    assert_eq!(
+        db.query_row(
+            "SELECT op FROM delta_log ORDER BY rowid DESC LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "events_replace"
+    );
+    assert_eq!(fixture.sync()["changed"], 0);
+    lines(
+        &path,
+        &[
+            json!({"type":"attachment","attachment":{"type":"future_delivery","prompt":"not indexed"}}),
+        ],
+        true,
+    );
+    let result = fixture.sync();
+    assert_eq!(result["coverage"]["claude"]["status"], "partial");
+    assert_eq!(
+        fixture.sync()["coverage"]["claude"]["unparsed_deliveries"],
+        1
+    );
+    assert_eq!(events(&db), expected);
+    lines(&path, &rows, false);
+    assert_eq!(
+        fixture.sync()["coverage"]["claude"]["unparsed_deliveries"],
+        0
+    );
+}
+
+#[test]
+fn delivery_gaps_follow_current_host_and_present_sources() {
+    let fixture = Fixture::new();
+    let path = fixture.path(".claude/projects/sample/pruned.jsonl");
+    lines(
+        &path,
+        &[
+            json!({"type":"user","uuid":"start","timestamp":"2026-01-01T01:00:00Z","cwd":"/sample","message":{"content":"start"}}),
+            json!({"type":"attachment","attachment":{"type":"queued_command","prompt":{"unknown":"shape"}}}),
+        ],
+        false,
+    );
+    let gaps = || fixture.sync()["coverage"]["claude"]["unparsed_deliveries"].clone();
+    assert_eq!(gaps(), 1);
+    let away = fixture.path("pruned.jsonl");
+    fs::rename(&path, &away).unwrap();
+    assert_eq!(gaps(), 0);
+    fs::rename(&away, &path).unwrap();
+    fixture
+        .db()
+        .execute(
+            "INSERT INTO meta VALUES('delivery_gap:other-host:pruned','4')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(gaps(), 1);
 }

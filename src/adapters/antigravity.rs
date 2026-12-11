@@ -296,13 +296,49 @@ pub(crate) fn full_transcript(compact: &Path) -> Option<PathBuf> {
     full.is_file().then_some(full)
 }
 
-fn load_full_steps(ctx: &Context, transcript: &Path) -> HashMap<i64, Value> {
-    let Some(full) = full_transcript(transcript) else {
-        return HashMap::new();
+pub(crate) fn expand_step(
+    ctx: &Context,
+    full: Option<&Path>,
+    cache: &mut Option<HashMap<i64, Value>>,
+    mut compact: Value,
+) -> Value {
+    let (Some(full), Some(idx), Some(fields)) = (
+        full,
+        compact["step_index"].as_i64(),
+        compact["truncated_fields"]
+            .as_array()
+            .filter(|a| a.iter().any(|f| f == "content" || f == "tool_calls")),
+    ) else {
+        return compact;
     };
-    records(ctx, &full, 0, None)
-        .filter_map(|(_, r)| r["step_index"].as_i64().map(|idx| (idx, r)))
-        .collect()
+    let steps = cache.get_or_insert_with(|| {
+        records(ctx, full, 0, None)
+            .filter_map(|(_, r)| r["step_index"].as_i64().map(|idx| (idx, r)))
+            .collect()
+    });
+    if let Some(expanded) = steps.get(&idx)
+        && ["type", "source", "created_at"]
+            .iter()
+            .all(|&key| compact[key] == expanded[key])
+    {
+        let replace_calls =
+            compact["tool_calls"].is_null() || fields.iter().any(|f| f == "tool_calls");
+        if fields.iter().any(|f| f == "content")
+            && expanded["content"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty())
+        {
+            compact["content"] = expanded["content"].clone();
+        }
+        if replace_calls
+            && expanded["tool_calls"]
+                .as_array()
+                .is_some_and(|calls| !calls.is_empty())
+        {
+            compact["tool_calls"] = expanded["tool_calls"].clone();
+        }
+    }
+    compact
 }
 
 impl StoreAdapter for Antigravity {
@@ -403,21 +439,11 @@ impl StoreAdapter for Antigravity {
                 records(ctx, &full, 0, needles).flat_map(|(_, record)| event_records(&record));
             return Ok(Box::new(events));
         }
-        let mut full_cache: Option<HashMap<i64, Value>> = None;
+        let full = full_transcript(&path);
+        let mut full_cache = None;
         let mut out = Vec::new();
         for (_, r) in records(ctx, &path, 0, needles) {
-            let has_trunc = r["truncated_fields"]
-                .as_array()
-                .is_some_and(|a| !a.is_empty());
-            let effective = if has_trunc {
-                let map = full_cache.get_or_insert_with(|| load_full_steps(ctx, &path));
-                r["step_index"]
-                    .as_i64()
-                    .and_then(|idx| map.get(&idx).cloned())
-                    .unwrap_or(r)
-            } else {
-                r
-            };
+            let effective = expand_step(ctx, full.as_deref(), &mut full_cache, r);
             out.extend(event_records(&effective));
         }
         Ok(Box::new(out.into_iter()))
