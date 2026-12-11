@@ -569,14 +569,9 @@ pub(crate) fn search(con: &Connection, args: Search<'_>, bounds: Bounds) -> Resu
              AND (?3 IS NULL OR e.ts>=?3) AND (?4 IS NULL OR e.session_id=?4)
              ORDER BY e.ts DESC,e.event_key"
         }
-        "memory_docs" => {
-            "SELECT d.doc_id,d.title,d.path,d.modified_at,
-             snippet(memory_docs_fts,-1,'[',']',' … ',32) AS snippet
-             FROM memory_docs_fts JOIN memory_docs d ON d.rowid=memory_docs_fts.rowid
-             WHERE memory_docs_fts MATCH ?1 AND (?2 IS NULL OR d.scope=?2)
-             AND (?3 IS NULL OR d.modified_at>=?3) AND ?4 IS NULL
-             ORDER BY d.modified_at DESC,d.doc_id"
-        }
+        "memory_docs" => bail!(
+            "traces_search source \"memory_docs\" is retired; search live file-backed memory with `python3 tools/memory.py find <terms>` or lore_search"
+        ),
         _ => bail!("invalid search source"),
     };
     let mut statement = con.prepare(sql)?;
@@ -602,4 +597,30 @@ pub(crate) fn describe(con: &Connection) -> Result<Value> {
         })
         .collect::<Result<_>>()?;
     Ok(json!({"schema_version":traces_db::SCHEMA_VERSION,"tables":tables}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_docs_search_reports_the_retired_surface() {
+        let con = Connection::open_in_memory().unwrap();
+        let args = Search {
+            query: "anything",
+            source: "memory_docs",
+            scope: None,
+            since: None,
+            session_id: None,
+        };
+        let Err(error) = search(&con, args, Bounds::default()) else {
+            panic!("memory_docs search succeeded");
+        };
+        let error = error.to_string();
+        assert!(
+            error.contains("traces_search source \"memory_docs\" is retired"),
+            "{error}"
+        );
+        assert!(error.contains("tools/memory.py find"), "{error}");
+    }
 }

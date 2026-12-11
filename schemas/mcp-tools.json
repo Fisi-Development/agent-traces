@@ -63,7 +63,7 @@
   },
   {
     "name": "traces_search",
-    "description": "Full-text search. Central ranks up to 2,000 recent global event matches or 200 session or document matches. Local sorts by recency.",
+    "description": "Full-text search. Central ranks up to 2,000 recent global event matches or 200 session matches. Local sorts by recency.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -74,8 +74,7 @@
         "source": {
           "type": "string",
           "enum": [
-            "events",
-            "memory_docs"
+            "events"
           ]
         },
         "since": {
