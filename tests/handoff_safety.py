@@ -172,7 +172,8 @@ def run_cases(binary, cargo_smoke=False, update_golden=False):
             assert actual.returncode == 0, actual.stderr
             if name == "10000-prompts":
                 print("10,000-prompt CLI timing: Rust %.3fs" % rust_elapsed)
-                assert rust_elapsed < 10, "Rust handoff took %.3fs" % rust_elapsed
+                limit = 10 if binary.parent.name == "release" else 30
+                assert rust_elapsed < limit, "Rust handoff took %.3fs (limit %ds)" % (rust_elapsed, limit)
             assert len(output.read_bytes()) <= 49152
             text = output.read_text(encoding="utf-8")
             label = "handoff safety " + name

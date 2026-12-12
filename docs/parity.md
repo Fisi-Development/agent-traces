@@ -19,7 +19,12 @@ seven Markdown/cap cases also compare stored artifacts and exit codes. Identity
 and child cases independently assert marker boundaries, rejection, exit codes
 and whether an artifact was written. Markdown checks preserve code-span and
 fence safety, UTF-8 byte caps, protected excerpts and omission counts. A native
-10,000-prompt performance guard remains independent of the goldens.
+10,000-prompt performance guard remains independent of the goldens. A binary
+under a `release` folder, as the Release workflow builds it, must finish in
+10 s; Release-workflow timings have been 0.2 to 0.4 s, including the
+x86_64-apple-darwin build under Rosetta. Any other binary, such as CI's debug
+build, gets 30 s: debug is about ten times slower on this fixture, and the
+hosted Intel Mac's debug runs measured 4.4 to 10.4 s in December 2026.
 
 Goldens are generated on Linux or macOS; `--update-golden` refuses to run on
 Windows. On Windows only, the driver turns CRLF into LF and backslashes into
