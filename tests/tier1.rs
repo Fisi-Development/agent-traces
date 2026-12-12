@@ -389,6 +389,7 @@ fn negative_sql_and_serialized_budget() {
         "SELECT 1; /* quit */ DELETE FROM events",
         "SELECT * FROM sqlite_schema",
         "SELECT * FROM watermarks",
+        "SELECT * FROM source_stats",
         "SELECT * FROM pragma_table_info('events')",
     ] {
         let out = fixture.run(&["sql", sql, "--json"]);
@@ -1047,4 +1048,418 @@ fn delivery_gaps_follow_current_host_and_present_sources() {
         )
         .unwrap();
     assert_eq!(gaps(), 1);
+}
+
+#[test]
+fn antigravity_incremental_append_and_legacy_expanded_compat() {
+    let fixture = Fixture::new();
+    let logs = fixture.path(".gemini/antigravity-cli/brain/inc-ag/.system_generated/logs");
+    let compact = logs.join("transcript.jsonl");
+    let full = logs.join("transcript_full.jsonl");
+    let step0 = json!({"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT",
+        "created_at":"2026-12-06T21:00:00Z","content":"prompt zero"});
+    let step1_c = json!({"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL",
+        "created_at":"2026-12-06T21:00:01Z","content":"short one","truncated_fields":["content"]});
+    let step1_f = json!({"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL",
+        "created_at":"2026-12-06T21:00:01Z","content":"expandedone"});
+    lines(&compact, &[step0.clone(), step1_c.clone()], false);
+    lines(&full, &[step0.clone(), step1_f.clone()], false);
+    assert_eq!(fixture.sync()["changed"], 1);
+
+    let con = fixture.db();
+    assert_eq!(matches(&con, "expandedone"), 1);
+
+    let step2_c = json!({"step_index":2,"type":"PLANNER_RESPONSE","source":"MODEL",
+        "created_at":"2026-12-06T21:00:02Z","content":"short two","truncated_fields":["content"]});
+    let step2_f = json!({"step_index":2,"type":"PLANNER_RESPONSE","source":"MODEL",
+        "created_at":"2026-12-06T21:00:02Z","content":"expandedtwo"});
+    lines(&compact, &[step2_c], true);
+    lines(&full, &[step2_f], true);
+    assert_eq!(fixture.sync()["changed"], 1);
+    let (op, first_seq, last_seq): (String, i64, i64) = con
+        .query_row(
+            "SELECT op,first_seq,last_seq FROM delta_log ORDER BY revision DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(op, "events_append");
+    assert_eq!((first_seq, last_seq), (2, 3));
+    assert_eq!(matches(&con, "expandedtwo"), 1);
+
+    let mut retro = step1_f.clone();
+    retro["content"] = json!("retroactiveone");
+    lines(&full, &[retro], true);
+    assert_eq!(fixture.sync()["changed"], 1);
+    let op: String = con
+        .query_row(
+            "SELECT op FROM delta_log ORDER BY revision DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(op, "events_replace");
+    assert_eq!(matches(&con, "retroactiveone"), 1);
+    assert_eq!(matches(&con, "expandedone"), 0);
+    fts_integrity(&con);
+
+    let meta = fs::metadata(&full).unwrap();
+    let modified = (
+        meta.len(),
+        meta.modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            .to_string(),
+    );
+    let legacy_full_hash = agent_traces::util::sha256_hex(
+        json!([Value::Null, Value::Null, Value::Null, modified])
+            .to_string()
+            .as_bytes(),
+    );
+    let current_ver: String = con
+        .query_row("SELECT source_version FROM watermarks LIMIT 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let base_ver = current_ver.strip_prefix("expanded:").unwrap();
+    let legacy_ver = format!("expanded:{legacy_full_hash}:{base_ver}");
+    con.execute("DELETE FROM source_stats", []).unwrap();
+    con.execute("UPDATE watermarks SET source_version=?", [&legacy_ver])
+        .unwrap();
+    assert_eq!(fixture.sync()["changed"], 0);
+    let cached_stats: i64 = con
+        .query_row("SELECT count(*) FROM source_stats", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(cached_stats, 1);
+
+    let pad = "p".repeat(5000);
+    let early_c = json!({"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT",
+        "created_at":"2026-12-06T21:00:00Z","content":"earlyshort","truncated_fields":["content"]});
+    let early_f1 = json!({"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT",
+        "created_at":"2026-12-06T21:00:00Z","content":"earlyalpha"});
+    let early_f2 = json!({"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT",
+        "created_at":"2026-12-06T21:00:00Z","content":"earlybravo"});
+    let tail_c = json!({"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL",
+        "created_at":"2026-12-06T21:00:01Z","content":pad});
+    lines(&compact, &[early_c, tail_c.clone()], false);
+    lines(&full, &[early_f1, tail_c.clone()], false);
+    assert_eq!(fixture.sync()["changed"], 1);
+    assert_eq!(matches(&con, "earlyalpha"), 1);
+
+    let new_mtime = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+    lines(&full, &[early_f2, tail_c], false);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&full)
+        .unwrap()
+        .set_modified(new_mtime)
+        .unwrap();
+    assert_eq!(fixture.sync()["changed"], 1);
+    assert_eq!(matches(&con, "earlybravo"), 1);
+    assert_eq!(matches(&con, "earlyalpha"), 0);
+
+    let torn_logs = fixture.path(".gemini/antigravity-cli/brain/torn-ag/.system_generated/logs");
+    let torn_c = torn_logs.join("transcript.jsonl");
+    let torn_f = torn_logs.join("transcript_full.jsonl");
+    let t0 = json!({"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT",
+        "created_at":"2026-12-06T21:00:00Z","content":"tornprompt"});
+    lines(&torn_c, std::slice::from_ref(&t0), false);
+    lines(&torn_f, std::slice::from_ref(&t0), false);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&torn_f)
+        .unwrap()
+        .write_all(b"{")
+        .unwrap();
+    fixture.sync();
+    let t1_c = json!({"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL",
+        "created_at":"2026-12-06T21:00:01Z","content":"compactfallback","truncated_fields":["content"]});
+    let t1_f = json!({"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL",
+        "created_at":"2026-12-06T21:00:01Z","content":"shouldnotexpand"});
+    lines(&torn_c, &[t1_c], true);
+    lines(&torn_f, &[t1_f], true);
+    let sync_out = fixture.sync();
+    assert_eq!(sync_out["coverage"]["antigravity"]["status"], "partial");
+    assert_eq!(matches(&con, "compactfallback"), 1);
+    assert_eq!(matches(&con, "shouldnotexpand"), 0);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let cache_mode = fs::metadata(fixture.path("cache/antigravity-meta-v1.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(cache_mode, 0o600);
+
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let kept = fixture.path(".claude/projects/sample/preserved-mtime.jsonl");
+        let rec1 = json!({"type":"user","uuid":"pm-1","timestamp":"2026-01-01T01:00:00Z","cwd":"/sample","message":{"content":"firstmark"}});
+        let rec2 = json!({"type":"user","uuid":"pm-1","timestamp":"2026-01-01T01:00:00Z","cwd":"/sample","message":{"content":"othertext"}});
+        lines(&kept, &[rec1], false);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&kept)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        assert_eq!(fixture.sync()["changed"], 1);
+        assert_eq!(matches(&con, "firstmark"), 1);
+        lines(&kept, &[rec2], false);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&kept)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        assert_eq!(fixture.sync()["changed"], 1);
+        assert_eq!(matches(&con, "othertext"), 1);
+        assert_eq!(matches(&con, "firstmark"), 0);
+    }
+}
+
+#[test]
+fn concurrent_sync_and_scrubbed_id_collision_preserve_sequences() {
+    let fixture = Fixture::new();
+    let shared = fixture.path(".claude/projects/sample/concurrent-session.jsonl");
+    let initial: Vec<Value> = (0..10)
+        .map(|i| {
+            json!({
+                "type": "user",
+                "uuid": format!("c-{i}"),
+                "timestamp": format!("2026-01-01T01:00:{i:02}Z"),
+                "cwd": "/sample",
+                "message": {"content": format!("msg {i}")}
+            })
+        })
+        .collect();
+    lines(&shared, &initial, false);
+
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let mut cmd = fixture.command();
+        cmd.arg("sync-db");
+        handles.push(std::thread::spawn(move || cmd.output().unwrap()));
+    }
+    for handle in handles {
+        let out = handle.join().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let con = fixture.db();
+    let count: i64 = con
+        .query_row(
+            "SELECT count(*) FROM events WHERE session_id='concurrent-session'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let next_seq: i64 = con
+        .query_row(
+            "SELECT next_seq FROM watermarks WHERE session_id='concurrent-session'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 10);
+    assert_eq!(next_seq, 10);
+
+    lines(
+        &shared,
+        &[json!({
+            "type": "user",
+            "uuid": "c-10",
+            "timestamp": "2026-01-01T01:00:10Z",
+            "cwd": "/sample",
+            "message": {"content": "msg 10"}
+        })],
+        true,
+    );
+    assert_eq!(fixture.sync()["changed"], 1);
+    let seqs: Vec<i64> = con
+        .prepare("SELECT seq FROM events WHERE session_id='concurrent-session' ORDER BY seq")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(seqs, (0..11).collect::<Vec<_>>());
+
+    let tok_a = ["ghp_", &"a".repeat(36)].concat();
+    let tok_b = ["ghp_", &"b".repeat(36)].concat();
+    let col_a = fixture.path(&format!(".claude/projects/sample/{tok_a}.jsonl"));
+    let col_b = fixture.path(&format!(".claude/projects/sample/{tok_b}.jsonl"));
+    lines(
+        &col_a,
+        &[json!({
+            "type": "user",
+            "uuid": "ca-1",
+            "timestamp": "2026-01-01T02:00:00Z",
+            "cwd": "/sample",
+            "message": {"content": "from-a"}
+        })],
+        false,
+    );
+    lines(
+        &col_b,
+        &[json!({
+            "type": "user",
+            "uuid": "cb-1",
+            "timestamp": "2026-01-01T02:00:01Z",
+            "cwd": "/sample",
+            "message": {"content": "from-b"}
+        })],
+        false,
+    );
+    let out = fixture.sync();
+    assert_eq!(out["coverage"]["claude"]["failed"], 0);
+    let dupes: i64 = con
+        .query_row(
+            "SELECT count(*) FROM (SELECT session_id,host,seq,count(*) c FROM events GROUP BY 1,2,3 HAVING c > 1)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(dupes, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn early_rewrite_with_growth_preserved_mtime_and_antigravity_meta_cache_refresh() {
+    let fixture = Fixture::new();
+    let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+
+    let claude_path = fixture.path(".claude/projects/sample/early-preserved.jsonl");
+    let big_pad = "p".repeat(6000);
+    let c0_a = json!({"type":"user","uuid":"ep-0","timestamp":"2026-01-01T01:00:00Z","cwd":"/sample","message":{"content":"origalpha"}});
+    let c0_b = json!({"type":"user","uuid":"ep-0","timestamp":"2026-01-01T01:00:00Z","cwd":"/sample","message":{"content":"editbravo"}});
+    let c1 = json!({"type":"assistant","uuid":"ep-1","timestamp":"2026-01-01T01:00:01Z","cwd":"/sample","message":{"content":[{"type":"text","text":big_pad}]}});
+    lines(&claude_path, &[c0_a, c1.clone()], false);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&claude_path)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    assert_eq!(fixture.sync()["changed"], 1);
+    let con = fixture.db();
+    assert_eq!(matches(&con, "origalpha"), 1);
+    lines(&claude_path, &[c0_b, c1], false);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&claude_path)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    assert_eq!(fixture.sync()["changed"], 1);
+    assert_eq!(matches(&con, "editbravo"), 1);
+    assert_eq!(matches(&con, "origalpha"), 0);
+
+    let ag_logs = fixture.path(".gemini/antigravity-cli/brain/grow-ag/.system_generated/logs");
+    let ag_c = ag_logs.join("transcript.jsonl");
+    let ag_f = ag_logs.join("transcript_full.jsonl");
+    let ag_pad = "q".repeat(6000);
+    let s0_c = json!({"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-06T21:00:00Z","content":"promptone"});
+    let s0_c2 = json!({"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-06T21:00:00Z","content":"prompttwo"});
+    let s1_c = json!({"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-12-06T21:00:01Z","content":"short","truncated_fields":["content"]});
+    let s1_f1 = json!({"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-12-06T21:00:01Z","content":"fullalpha"});
+    let s1_f2 = json!({"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-12-06T21:00:01Z","content":"fullbravo"});
+    let s2 = json!({"step_index":2,"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-12-06T21:00:02Z","content":ag_pad});
+    lines(&ag_c, &[s0_c.clone(), s1_c.clone(), s2.clone()], false);
+    lines(&ag_f, &[s0_c.clone(), s1_f1, s2.clone()], false);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&ag_c)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    let listed1: Value =
+        serde_json::from_str(&fixture.ok(&["ls", "--all", "--harness", "antigravity", "--json"]))
+            .unwrap();
+    assert_eq!(listed1["first_prompt"], "promptone");
+    assert_eq!(fixture.sync()["changed"], 1);
+    assert_eq!(matches(&con, "fullalpha"), 1);
+
+    let s3 = json!({"step_index":3,"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-12-06T21:00:03Z","content":"stepthree"});
+    lines(&ag_c, std::slice::from_ref(&s3), true);
+    lines(&ag_f, &[s0_c, s1_f2.clone(), s2.clone(), s3.clone()], false);
+    assert_eq!(fixture.sync()["changed"], 1);
+    assert_eq!(matches(&con, "fullbravo"), 1);
+    assert_eq!(matches(&con, "fullalpha"), 0);
+    assert_eq!(matches(&con, "stepthree"), 1);
+
+    lines(&ag_c, &[s0_c2.clone(), s1_c, s2.clone(), s3.clone()], false);
+    lines(&ag_f, &[s0_c2, s1_f2, s2, s3], false);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&ag_c)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    let listed2: Value =
+        serde_json::from_str(&fixture.ok(&["ls", "--all", "--harness", "antigravity", "--json"]))
+            .unwrap();
+    assert_eq!(listed2["first_prompt"], "prompttwo");
+    assert_eq!(fixture.sync()["changed"], 1);
+    let fp: String = con
+        .query_row(
+            "SELECT first_prompt FROM sessions WHERE session_id='grow-ag'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(fp, "prompttwo");
+
+    let ahead_logs = fixture.path(".gemini/antigravity-cli/brain/ahead-ag/.system_generated/logs");
+    let ahead_c = ahead_logs.join("transcript.jsonl");
+    let ahead_f = ahead_logs.join("transcript_full.jsonl");
+    let a0 = json!({"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-06T21:00:00Z","content":"aheadprompt"});
+    let a1_c = json!({"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-12-06T21:00:01Z","content":"shortone","truncated_fields":["content"]});
+    let a1_f = json!({"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-12-06T21:00:01Z","content":"expandedone"});
+    let a2_c = json!({"step_index":2,"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-12-06T21:00:02Z","content":"shorttwo","truncated_fields":["content"]});
+    let a2_f = json!({"step_index":2,"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-12-06T21:00:02Z","content":"expandedtwo"});
+    lines(&ahead_c, std::slice::from_ref(&a0), false);
+    lines(&ahead_f, &[a0, a1_f], false);
+    assert_eq!(fixture.sync()["changed"], 1);
+    lines(&ahead_c, &[a1_c, a2_c], true);
+    lines(&ahead_f, &[a2_f], true);
+    assert_eq!(fixture.sync()["changed"], 1);
+    assert_eq!(matches(&con, "expandedone"), 1);
+    assert_eq!(matches(&con, "shortone"), 0);
+    assert_eq!(matches(&con, "expandedtwo"), 1);
+    assert_eq!(matches(&con, "shorttwo"), 0);
+
+    let mal_logs = fixture.path(".gemini/antigravity-cli/brain/mal-fb-ag/.system_generated/logs");
+    let mal_c = mal_logs.join("transcript.jsonl");
+    let mal_f = mal_logs.join("transcript_full.jsonl");
+    let m0 = json!({"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-06T21:00:00Z","content":"malprompt"});
+    let m1 = json!({"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-12-06T21:00:01Z","model":"test-model","content":"m1"});
+    let m2 = json!({"step_index":2,"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-12-06T21:00:02Z","content":"m2"});
+    let m3_c = json!({"step_index":3,"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-12-06T21:00:03Z","content":"shortm3","truncated_fields":["content"]});
+    let m3_f = json!({"step_index":3,"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-12-06T21:00:03Z","content":"expandedm3"});
+    let m4_c = json!({"step_index":4,"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-12-06T21:00:04Z","content":"shortm4","truncated_fields":["content"]});
+    let m4_f = json!({"step_index":4,"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-12-06T21:00:04Z","content":"expandedm4"});
+    lines(&mal_c, &[m0.clone(), m1.clone()], false);
+    lines(&mal_f, &[m0, m1, m3_f], false);
+    assert_eq!(fixture.sync()["changed"], 1);
+    lines(&mal_c, &[m2], true);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&mal_c)
+        .unwrap()
+        .write_all(b"{bad json\n")
+        .unwrap();
+    lines(&mal_c, &[m3_c, m4_c], true);
+    lines(&mal_f, &[m4_f], true);
+    let mal_out = fixture.sync();
+    assert_eq!(mal_out["changed"], 1);
+    assert_eq!(mal_out["coverage"]["antigravity"]["status"], "partial");
+    assert_eq!(matches(&con, "expandedm3"), 1);
+    assert_eq!(matches(&con, "expandedm4"), 1);
 }

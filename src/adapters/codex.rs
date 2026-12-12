@@ -28,10 +28,35 @@ fn dirs(path: &Path) -> Vec<PathBuf> {
 /// Two Codex homes can index the same thread and transcript (a copied or
 /// migrated state_5.sqlite). Keeps one row per id and transcript, preferring
 /// the home that holds the file; different transcripts under one id stay.
+fn canonical_parent_cached(cache: &mut HashMap<PathBuf, PathBuf>, path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(dir), Some(name)) => {
+            let canon_dir = cache.entry(dir.to_path_buf()).or_insert_with(|| {
+                std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+            });
+            canon_dir.join(name)
+        }
+        _ => path.to_path_buf(),
+    }
+}
+
+fn canonical_path_cached(cache: &mut HashMap<PathBuf, PathBuf>, path: &Path) -> PathBuf {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    }
+    canonical_parent_cached(cache, path)
+}
+
 fn one_row_per_transcript(ctx: &Context, rows: Vec<Session>) -> Vec<Session> {
-    // One spelling per file: expanded, canonical, and case-folded on Windows,
-    // used for both the transcript key and the home that owns it.
-    let norm = |raw: &str| {
+    let mut dir_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
+    let mut norm_path = |raw: &str| {
+        let p = ctx.expand(raw);
+        let p = canonical_path_cached(&mut dir_cache, &p)
+            .to_string_lossy()
+            .into_owned();
+        if cfg!(windows) { p.to_lowercase() } else { p }
+    };
+    let norm_home = |raw: &str| {
         let p = ctx.expand(raw);
         let p = std::fs::canonicalize(&p)
             .unwrap_or(p)
@@ -39,29 +64,35 @@ fn one_row_per_transcript(ctx: &Context, rows: Vec<Session>) -> Vec<Session> {
             .into_owned();
         if cfg!(windows) { p.to_lowercase() } else { p }
     };
-    let key = |r: &Session| {
-        let path = s(r, "path");
-        (
-            s(r, "id").to_owned(),
-            if path.is_empty() {
-                String::new()
-            } else {
-                norm(path)
-            },
-        )
-    };
-    let owns = |r: &Session, path: &str| Path::new(path).starts_with(norm(s(r, "home")));
+    let mut home_norm: HashMap<String, String> = HashMap::new();
     let mut out: Vec<Session> = Vec::new();
     let mut seen: HashMap<(String, String), usize> = HashMap::new();
     for row in rows {
-        let k = key(&row);
+        let raw_path = s(&row, "path");
+        let key_path = if raw_path.is_empty() {
+            String::new()
+        } else {
+            norm_path(raw_path)
+        };
+        let k = (s(&row, "id").to_owned(), key_path);
         if k.1.is_empty() {
             out.push(row);
             continue;
         }
+        let row_home = s(&row, "home").to_owned();
+        let nh = home_norm
+            .entry(row_home.clone())
+            .or_insert_with(|| norm_home(&row_home))
+            .clone();
+        let row_owns = Path::new(&k.1).starts_with(&nh);
         match seen.get(&k) {
             Some(&i) => {
-                if !owns(&out[i], &k.1) && owns(&row, &k.1) {
+                let prev_home = s(&out[i], "home").to_owned();
+                let pnh = home_norm
+                    .entry(prev_home.clone())
+                    .or_insert_with(|| norm_home(&prev_home))
+                    .clone();
+                if !Path::new(&k.1).starts_with(&pnh) && row_owns {
                     out[i] = row;
                 }
             }
@@ -185,30 +216,31 @@ impl Codex {
         }
         out
     }
-    /// One spelling per transcript: the `.jsonl` name (a `.zst` sibling is
-    /// the same transcript), its folder canonical, case-folded on Windows.
+    #[cfg(test)]
     fn transcript(ctx: &Context, raw: &Path) -> String {
+        Self::transcript_cached(ctx, raw, &mut HashMap::new())
+    }
+    fn transcript_cached(
+        ctx: &Context,
+        raw: &Path,
+        dir_cache: &mut HashMap<PathBuf, PathBuf>,
+    ) -> String {
         let p = ctx.expand(&raw.to_string_lossy());
         let p = match p.to_string_lossy().strip_suffix(".zst") {
             Some(plain) => PathBuf::from(plain),
             None => p,
         };
-        // A bare or relative name has an empty or relative parent that
-        // cannot canonicalize; anchor it first, as the walk's paths are.
         let p = std::path::absolute(&p).unwrap_or(p);
-        let p = match (p.parent(), p.file_name()) {
-            (Some(dir), Some(name)) => std::fs::canonicalize(dir)
-                .map(|d| d.join(name))
-                .unwrap_or(p.clone()),
-            _ => p,
-        };
-        let p = p.to_string_lossy().into_owned();
+        let p = canonical_parent_cached(dir_cache, &p)
+            .to_string_lossy()
+            .into_owned();
         if cfg!(windows) { p.to_lowercase() } else { p }
     }
-    /// The transcripts every home's `state_5.sqlite` indexes, and the ids of
-    /// indexed threads whose recorded file is gone (moved, so a rollout with
-    /// that id elsewhere is the same thread).
-    fn indexed(ctx: &Context, homes: &[PathBuf]) -> (HashSet<String>, HashSet<String>) {
+    fn indexed(
+        ctx: &Context,
+        homes: &[PathBuf],
+        dir_cache: &mut HashMap<PathBuf, PathBuf>,
+    ) -> (HashSet<String>, HashSet<String>) {
         let (mut paths, mut stale) = (HashSet::new(), HashSet::new());
         for home in homes {
             let index = home.join("state_5.sqlite");
@@ -221,30 +253,25 @@ impl Codex {
                     if !jsonl::exists(&path) {
                         stale.insert(s(&r, "id").to_owned());
                     }
-                    paths.insert(Self::transcript(ctx, &path));
+                    paths.insert(Self::transcript_cached(ctx, &path, dir_cache));
                 }
             }
         }
         (paths, stale)
     }
-    /// Rollouts in `home` that no home's index names (Codex never indexed
-    /// them, or the home has no index), last written at or after `since`.
-    /// A different transcript under an indexed id still lists, as
-    /// `one_row_per_transcript` keeps it. Listing read only the index before
-    /// 0.4.11, so `ls` and `usage --since` missed them while a lookup by id
-    /// found them.
     fn unindexed(
         ctx: &Context,
         home: &Path,
         since: Option<DateTime<Utc>>,
         (paths, stale): &(HashSet<String>, HashSet<String>),
+        dir_cache: &mut HashMap<PathBuf, PathBuf>,
     ) -> Vec<Session> {
         Self::rollout_files(home)
             .into_iter()
             .filter(|p| {
                 since.is_none_or(|t| crate::adapters::claude::mtime(p).is_none_or(|m| m >= t))
             })
-            .filter(|p| !paths.contains(&Self::transcript(ctx, p)))
+            .filter(|p| !paths.contains(&Self::transcript_cached(ctx, p, dir_cache)))
             .map(|p| Self::from_rollout(ctx, home, &p))
             .filter(|r| !stale.contains(s(r, "id")))
             .collect()
@@ -324,14 +351,38 @@ impl StoreAdapter for Codex {
     ) -> Result<Vec<Session>> {
         let mut out = Vec::new();
         let homes = self.homes(ctx);
-        let indexed = Self::indexed(ctx, &homes);
-        for home in homes {
-            out.extend(if let Some(t) = since {
-                self.rows(ctx, &home, "where updated_at >= ?", &[json!(t.timestamp())])?
-            } else {
-                self.rows(ctx, &home, "", &[])?
-            });
-            out.extend(Self::unindexed(ctx, &home, since, &indexed));
+        let mut dir_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
+        let indexed = if let Some(t) = since {
+            let indexed = Self::indexed(ctx, &homes, &mut dir_cache);
+            for home in &homes {
+                out.extend(self.rows(
+                    ctx,
+                    home,
+                    "where updated_at >= ?",
+                    &[json!(t.timestamp())],
+                )?);
+            }
+            indexed
+        } else {
+            let (mut paths, mut stale) = (HashSet::new(), HashSet::new());
+            for home in &homes {
+                let rows = self.rows(ctx, home, "", &[])?;
+                for r in &rows {
+                    let raw = s(r, "path");
+                    if !raw.is_empty() {
+                        let path = ctx.expand(raw);
+                        if !jsonl::exists(&path) {
+                            stale.insert(s(r, "id").to_owned());
+                        }
+                        paths.insert(Self::transcript_cached(ctx, &path, &mut dir_cache));
+                    }
+                }
+                out.extend(rows);
+            }
+            (paths, stale)
+        };
+        for home in &homes {
+            out.extend(Self::unindexed(ctx, home, since, &indexed, &mut dir_cache));
         }
         if !subagents {
             out.retain(|r| {
@@ -1123,5 +1174,33 @@ mod database_tests {
         assert_eq!(row["started"], "2026-01-01T00:00:00Z");
         assert!(row.get("archived").is_none());
         assert!(row.get("branch").is_none());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_rollout_deduplicates_across_homes() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = Context::from_env();
+        ctx.home = dir.path().into();
+        let home_a = dir.path().join(".codex");
+        let home_b = dir.path().join(".codex-alt");
+        let day_a = home_a.join("sessions/2026/11/16");
+        let day_b = home_b.join("sessions/2026/11/16");
+        std::fs::create_dir_all(&day_a).unwrap();
+        std::fs::create_dir_all(&day_b).unwrap();
+        let id = "019eb9ff-338d-79e2-8be3-8444bb8fb111";
+        let target = day_a.join(format!("rollout-2026-11-16T10-15-00-{id}.jsonl"));
+        let link = day_b.join(format!("rollout-2026-11-16T10-15-00-{id}.jsonl"));
+        std::fs::write(
+            &target,
+            format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\"}}}}\n"),
+        )
+        .unwrap();
+        symlink(&target, &link).unwrap();
+        index_thread(&home_a, id, &target);
+        index_thread(&home_b, id, &link);
+        let rows = Codex.sessions(&ctx, None, false).unwrap();
+        let hits: Vec<_> = rows.iter().filter(|r| r["id"] == id).collect();
+        assert_eq!(hits.len(), 1, "{rows:?}");
     }
 }

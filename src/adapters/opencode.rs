@@ -39,13 +39,12 @@ impl OpenCode {
             );
             return Ok(vec![]);
         }
-        let watermark_fields = if ctx.normalized_sync.get() {
-            // Native layouts with independently stamped message/part rows can
-            // mutate without updating session_v2.time_updated.
+        let (watermark_fields, watermark_joins) = if ctx.normalized_sync.get() {
             let mut fields = String::new();
-            for (table, id) in [
-                ("session_message", "message_updated"),
-                ("session_part", "part_updated"),
+            let mut joins = String::new();
+            for (table, alias, id) in [
+                ("session_message", "sm_wm", "message_updated"),
+                ("session_part", "sp_wm", "part_updated"),
             ] {
                 let columns = db::query(
                     &con,
@@ -54,17 +53,20 @@ impl OpenCode {
                 )?;
                 let has = |name: &str| columns.iter().any(|col| col["name"].as_str() == Some(name));
                 if has("session_id") && has("time_updated") {
-                    fields.push_str(&format!(",(select max(n.time_updated) from {table} n where n.session_id=session_v2.id) as {id}"));
+                    fields.push_str(&format!(",{alias}.{id}"));
+                    joins.push_str(&format!(
+                        " left join (select session_id, max(time_updated) as {id} from {table} group by session_id) {alias} on {alias}.session_id=session_v2.id"
+                    ));
                 }
             }
-            fields
+            (fields, joins)
         } else {
-            String::new()
+            (String::new(), String::new())
         };
         let rows = match db::query(
             &con,
             &format!(
-                "select id,parent_id,directory,title,model,agent,time_created,time_updated,time_archived{watermark_fields} from session_v2 {filter}"
+                "select session_v2.id,session_v2.parent_id,session_v2.directory,session_v2.title,session_v2.model,session_v2.agent,session_v2.time_created,session_v2.time_updated,session_v2.time_archived{watermark_fields} from session_v2{watermark_joins} {filter}"
             ),
             args,
         ) {

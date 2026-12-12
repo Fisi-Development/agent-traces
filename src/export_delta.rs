@@ -14,8 +14,9 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     fs,
-    io::Write,
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
 };
 
@@ -59,11 +60,15 @@ fn classify(config: &ScopeConfig, session: &Value, original: &str) -> String {
     }
 }
 
-fn scrub(mut value: Value) -> Value {
+fn emit_scrubbed(output: &mut dyn Write, mut value: Value) -> Result<()> {
     omit_blobs(&mut value);
+    let encoded = serde_json::to_string(&value)?;
     let mut copies = CopySet::default();
-    copies.collect(&value.to_string());
-    copies.matcher().value(&value)
+    copies.collect_json(&encoded);
+    let clean = copies.matcher().replace_json(&encoded);
+    output.write_all(clean.as_bytes())?;
+    output.write_all(b"\n")?;
+    Ok(())
 }
 
 fn wire_id(harness: &str, native: &str) -> String {
@@ -163,68 +168,140 @@ fn batch(
     metadata: &Value,
     config: &ScopeConfig,
 ) -> Result<Value> {
-    let values = [
-        json!(session),
-        json!(host),
-        json!(range.start),
-        json!(range.end),
-    ];
-    let mut events = sqlite::query(
-        con,
-        "SELECT * FROM events WHERE session_id=?1 AND host=?2 AND seq>=?3 AND seq<?4 ORDER BY seq",
-        &values,
-    )?;
-    let links = |table| {
-        sqlite::query(
-            con,
-            &format!(
-                "SELECT a.* FROM {table} a JOIN events e USING(event_key)
-            WHERE e.session_id=?1 AND e.host=?2 AND e.seq>=?3 AND e.seq<?4 ORDER BY e.seq,a.rowid"
-            ),
-            &values,
-        )
-    };
-    let mut files = group(
-        links("session_files")?,
-        |item| json!({"path":item["path"],"op":item["op"]}),
-    );
-    let mut commits = group(links("session_commits")?, |item| item["sha"].clone());
-    let mut skills = group(
-        links("session_skills")?,
-        |item| json!({"skill_name":item["skill_name"],"path":item["path"]}),
-    );
-    for event in &mut events {
-        let key = s(event, "event_key").to_owned();
-        event["scope"] = json!(classify(config, metadata, s(event, "scope")));
-        event["session_id"] = metadata["session_id"].clone();
-        if event["kind"] == "tool_use" && s(event, "text").is_empty() {
-            event["text"] = event["tool_input"].as_str().unwrap_or_default().into();
+    let mut files: HashMap<String, Vec<Value>> = HashMap::new();
+    {
+        let mut stmt = con.prepare_cached(
+            "SELECT a.event_key,a.path,a.op FROM session_files a JOIN events e USING(event_key)
+             WHERE e.session_id=?1 AND e.host=?2 AND e.seq>=?3 AND e.seq<?4 ORDER BY e.seq,a.rowid",
+        )?;
+        let rows = stmt.query_map(params![session, host, range.start, range.end], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (key, path, op) = row?;
+            files
+                .entry(key)
+                .or_default()
+                .push(json!({"path": path, "op": op}));
         }
-        event["is_error"] = json!(event["is_error"] == 1);
-        event["blob_omitted"] = json!(event["blob_omitted"] == 1);
-        event["meta"] =
-            json!({"model":event["model"],"phase":event["phase"],"tool_input":event["tool_input"]});
-        event["files"] = json!(files.remove(&key).unwrap_or_default());
-        event["commits"] = json!(commits.remove(&key).unwrap_or_default());
-        event["skills"] = json!(skills.remove(&key).unwrap_or_default());
     }
-    Ok(scrub(
-        json!({"op":op,"session_id":metadata["session_id"],"host":host,"events":events}),
-    ))
-}
-
-fn group(
-    items: Vec<Value>,
-    project: impl Fn(&Value) -> Value,
-) -> std::collections::HashMap<String, Vec<Value>> {
-    let mut grouped = std::collections::HashMap::<_, Vec<_>>::new();
-    for item in items {
-        grouped
-            .entry(s(&item, "event_key").to_owned())
-            .or_default()
-            .push(project(&item));
+    let mut commits: HashMap<String, Vec<Value>> = HashMap::new();
+    {
+        let mut stmt = con.prepare_cached(
+            "SELECT a.event_key,a.sha FROM session_commits a JOIN events e USING(event_key)
+             WHERE e.session_id=?1 AND e.host=?2 AND e.seq>=?3 AND e.seq<?4 ORDER BY e.seq,a.rowid",
+        )?;
+        let rows = stmt.query_map(params![session, host, range.start, range.end], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (key, sha) = row?;
+            commits.entry(key).or_default().push(Value::String(sha));
+        }
     }
-    grouped
+    let mut skills: HashMap<String, Vec<Value>> = HashMap::new();
+    {
+        let mut stmt = con.prepare_cached(
+            "SELECT a.event_key,a.skill_name,a.path FROM session_skills a JOIN events e USING(event_key)
+             WHERE e.session_id=?1 AND e.host=?2 AND e.seq>=?3 AND e.seq<?4 ORDER BY e.seq,a.rowid",
+        )?;
+        let rows = stmt.query_map(params![session, host, range.start, range.end], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (key, skill_name, path) = row?;
+            skills
+                .entry(key)
+                .or_default()
+                .push(json!({"skill_name": skill_name, "path": path}));
+        }
+    }
+    let mut stmt = con.prepare_cached(
+        "SELECT event_key,seq,ts,role,kind,tool_name,tool_use_id,is_error,exit_code,duration_ms,model,phase,text,tool_input,blob_omitted,scope
+         FROM events WHERE session_id=?1 AND host=?2 AND seq>=?3 AND seq<?4 ORDER BY seq",
+    )?;
+    let wire_session = &metadata["session_id"];
+    let mut events = Vec::new();
+    let rows = stmt.query_map(params![session, host, range.start, range.end], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, Option<String>>(6)?,
+            r.get::<_, i64>(7)?,
+            r.get::<_, Option<i64>>(8)?,
+            r.get::<_, Option<i64>>(9)?,
+            r.get::<_, Option<String>>(10)?,
+            r.get::<_, Option<String>>(11)?,
+            r.get::<_, String>(12)?,
+            r.get::<_, Option<String>>(13)?,
+            r.get::<_, i64>(14)?,
+            r.get::<_, String>(15)?,
+        ))
+    })?;
+    for row in rows {
+        let (
+            key,
+            seq,
+            ts,
+            role,
+            kind,
+            tool_name,
+            tool_use_id,
+            is_error,
+            exit_code,
+            duration_ms,
+            model,
+            phase,
+            mut text,
+            tool_input,
+            blob_omitted,
+            raw_scope,
+        ) = row?;
+        let scope = classify(config, metadata, &raw_scope);
+        if kind == "tool_use" && text.is_empty() {
+            text = tool_input.clone().unwrap_or_default();
+        }
+        let ev_files = files.remove(&key).unwrap_or_default();
+        let ev_commits = commits.remove(&key).unwrap_or_default();
+        let ev_skills = skills.remove(&key).unwrap_or_default();
+        events.push(json!({
+            "event_key": key,
+            "session_id": wire_session,
+            "host": host,
+            "seq": seq,
+            "ts": ts,
+            "role": role,
+            "kind": kind,
+            "tool_name": tool_name,
+            "tool_use_id": tool_use_id,
+            "is_error": is_error == 1,
+            "exit_code": exit_code,
+            "duration_ms": duration_ms,
+            "model": model,
+            "phase": phase,
+            "text": text,
+            "tool_input": tool_input,
+            "blob_omitted": blob_omitted == 1,
+            "scope": scope,
+            "meta": {"model": model, "phase": phase, "tool_input": tool_input},
+            "files": ev_files,
+            "commits": ev_commits,
+            "skills": ev_skills,
+        }));
+    }
+    Ok(json!({"op": op, "session_id": wire_session, "host": host, "events": events}))
 }
 
 fn emit(output: &mut dyn Write, record: &Value) -> Result<()> {
@@ -294,22 +371,20 @@ fn stream(
         }
         let metadata = session_op(con, &session, &host, config)?;
         if metadata.row.is_object() {
-            emit(
+            emit_scrubbed(
                 output,
-                &scrub(
-                    json!({"op":"session_upsert","session_id":metadata.row["session_id"],"session":metadata.row,
+                json!({"op":"session_upsert","session_id":metadata.row["session_id"],"session":metadata.row,
                 "source_key":metadata.source_key}),
-                ),
             )?;
         }
         for alias in metadata.aliases {
-            emit(output, &scrub(json!({"op":"t3_alias","alias":alias})))?;
+            emit_scrubbed(output, json!({"op":"t3_alias","alias":alias}))?;
         }
         let stop = first + count.min(remaining);
         if count > 0 || op == "events_replace" {
-            emit(
+            emit_scrubbed(
                 output,
-                &batch(
+                batch(
                     con,
                     &op,
                     &session,
@@ -409,12 +484,16 @@ pub fn export(
         let parent = out.parent().unwrap();
         fs::create_dir_all(parent)?;
         let mut output = tempfile::NamedTempFile::new_in(parent)?;
-        let next = stream(&tx, cursor, max_events, &config, &mut output)?;
+        let next = {
+            let mut buffered = BufWriter::with_capacity(256 * 1024, &mut output);
+            stream(&tx, cursor, max_events, &config, &mut buffered)?
+        };
         output.as_file().sync_all()?;
         output.persist(out)?;
         next
     } else {
-        stream(&tx, cursor, max_events, &config, stdout)?
+        let mut buffered = BufWriter::with_capacity(256 * 1024, stdout);
+        stream(&tx, cursor, max_events, &config, &mut buffered)?
     };
     tx.commit()?;
     core::write_artifacts(ctx, &[(cursor_path, serde_json::to_string(&next)? + "\n")])

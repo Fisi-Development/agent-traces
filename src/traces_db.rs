@@ -11,8 +11,9 @@ use crate::{
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use regex::Regex;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
@@ -21,12 +22,15 @@ use std::{
     path::{Path, PathBuf},
     str::Chars,
     sync::LazyLock,
-    time::{Duration, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 pub const SCHEMA_VERSION: u32 = 1;
 const EPOCH: &str = "1970-01-01T00:00:00Z";
 const TAIL: u64 = 4096;
+const BATCH_SESSIONS: usize = 256;
+const BATCH_EVENTS: i64 = 20_000;
+const RACY_WINDOW_NS: u128 = 2_000_000_000;
 
 pub fn path(ctx: &Context, override_path: Option<&Path>) -> PathBuf {
     override_path.map_or_else(
@@ -87,10 +91,40 @@ fn open_writer(path: &Path) -> Result<Connection> {
         } else {
             check_schema(&tx)?;
         }
+        let has_ctime: bool = tx
+            .query_row(
+                "SELECT count(*) > 0 FROM pragma_table_info('source_stats') WHERE name='ctime_ns'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        if !has_ctime {
+            tx.execute_batch(
+                "DROP TABLE IF EXISTS source_stats;
+                 CREATE TABLE source_stats(
+                    source_key TEXT PRIMARY KEY,
+                    size INTEGER NOT NULL,
+                    mtime_ns INTEGER NOT NULL,
+                    dev INTEGER NOT NULL,
+                    ino INTEGER NOT NULL,
+                    ctime_ns INTEGER NOT NULL,
+                    full_size INTEGER,
+                    full_mtime_ns INTEGER,
+                    full_dev INTEGER,
+                    full_ino INTEGER,
+                    full_ctime_ns INTEGER,
+                    full_tail_hash TEXT,
+                    max_step_index INTEGER
+                )",
+            )?;
+        }
         tx.commit()?;
     }
     con.pragma_update(None, "foreign_keys", true)?;
     con.pragma_update(None, "journal_mode", "WAL")?;
+    con.pragma_update(None, "cache_size", -65536)?;
+    con.pragma_update(None, "temp_store", "MEMORY")?;
+    con.pragma_update(None, "wal_autocheckpoint", 8192)?;
     Ok(con)
 }
 
@@ -109,7 +143,7 @@ fn host(ctx: &Context) -> String {
     )
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct Watermark {
     mode: String,
     offset: u64,
@@ -121,15 +155,263 @@ struct Watermark {
     tokens: [i64; 2],
 }
 
-fn watermark(tx: &Transaction<'_>, key: &str) -> Result<Option<Watermark>> {
-    Ok(tx.query_row(
-        "SELECT mode,byte_offset,tail_hash,source_version,next_seq,scope,started_at,input_tokens,output_tokens
-         FROM watermarks WHERE source_key=?",
-        [key],
-        |row| Ok(Watermark {mode:row.get(0)?,offset:row.get::<_,i64>(1)?.max(0) as u64,tail:row.get(2)?,
-            version:row.get(3)?,seq:row.get(4)?,scope:row.get(5)?,started_at:row.get(6)?,
-            tokens:[row.get(7)?,row.get(8)?]}),
-    ).optional()?)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    size: u64,
+    mtime_ns: i64,
+    dev: i64,
+    ino: i64,
+    ctime_ns: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SourceStat {
+    size: i64,
+    mtime_ns: i64,
+    dev: i64,
+    ino: i64,
+    ctime_ns: i64,
+    full_size: Option<i64>,
+    full_mtime_ns: Option<i64>,
+    full_dev: Option<i64>,
+    full_ino: Option<i64>,
+    full_ctime_ns: Option<i64>,
+    full_tail_hash: Option<String>,
+    max_step_index: Option<i64>,
+}
+
+struct SyncCache {
+    watermarks: HashMap<String, Watermark>,
+    session_hosts: HashMap<String, String>,
+    source_stats: HashMap<String, SourceStat>,
+    repo_roots: HashMap<String, Option<String>>,
+    racy_cutoff_ns: i64,
+}
+
+impl SyncCache {
+    fn load(con: &Connection, host: &str) -> Result<Self> {
+        let mut watermarks = HashMap::new();
+        {
+            let mut stmt = con.prepare(
+                "SELECT source_key,mode,byte_offset,tail_hash,source_version,next_seq,scope,started_at,input_tokens,output_tokens FROM watermarks",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    Watermark {
+                        mode: row.get(1)?,
+                        offset: row.get::<_, i64>(2)?.max(0) as u64,
+                        tail: row.get(3)?,
+                        version: row.get(4)?,
+                        seq: row.get(5)?,
+                        scope: row.get(6)?,
+                        started_at: row.get(7)?,
+                        tokens: [row.get(8)?, row.get(9)?],
+                    },
+                ))
+            })?;
+            for entry in rows {
+                let (key, mark) = entry?;
+                watermarks.insert(key, mark);
+            }
+        }
+        let mut session_hosts = HashMap::new();
+        {
+            let mut stmt =
+                con.prepare("SELECT session_id,source_key FROM session_hosts WHERE host=?")?;
+            let rows = stmt.query_map([host], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for entry in rows {
+                let (sid, key) = entry?;
+                session_hosts.insert(sid, key);
+            }
+        }
+        let mut source_stats = HashMap::new();
+        {
+            let mut stmt = con.prepare(
+                "SELECT source_key,size,mtime_ns,dev,ino,ctime_ns,full_size,full_mtime_ns,full_dev,full_ino,full_ctime_ns,full_tail_hash,max_step_index FROM source_stats",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    SourceStat {
+                        size: row.get(1)?,
+                        mtime_ns: row.get(2)?,
+                        dev: row.get(3)?,
+                        ino: row.get(4)?,
+                        ctime_ns: row.get(5)?,
+                        full_size: row.get(6)?,
+                        full_mtime_ns: row.get(7)?,
+                        full_dev: row.get(8)?,
+                        full_ino: row.get(9)?,
+                        full_ctime_ns: row.get(10)?,
+                        full_tail_hash: row.get(11)?,
+                        max_step_index: row.get(12)?,
+                    },
+                ))
+            })?;
+            for entry in rows {
+                let (key, stat) = entry?;
+                source_stats.insert(key, stat);
+            }
+        }
+        let now_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let racy_cutoff_ns = now_ns.saturating_sub(RACY_WINDOW_NS).min(i64::MAX as u128) as i64;
+        Ok(Self {
+            watermarks,
+            session_hosts,
+            source_stats,
+            repo_roots: HashMap::new(),
+            racy_cutoff_ns,
+        })
+    }
+
+    fn repo_root(&mut self, cwd: &str) -> Option<String> {
+        if cwd.is_empty() {
+            return None;
+        }
+        if let Some(found) = self.repo_roots.get(cwd) {
+            return found.clone();
+        }
+        let found = repo_root(cwd);
+        self.repo_roots.insert(cwd.to_owned(), found.clone());
+        found
+    }
+}
+
+fn file_stamp(meta: &fs::Metadata) -> FileStamp {
+    let size = meta.len();
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos().min(i64::MAX as u128) as i64);
+    #[cfg(unix)]
+    let (dev, ino, ctime_ns) = {
+        use std::os::unix::fs::MetadataExt;
+        let ctime_ns = (meta.ctime() as i128)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(meta.ctime_nsec() as i128)
+            .clamp(0, i64::MAX as i128) as i64;
+        (meta.dev() as i64, meta.ino() as i64, ctime_ns)
+    };
+    #[cfg(not(unix))]
+    let (dev, ino, ctime_ns) = (0, 0, i64::MAX);
+    FileStamp {
+        size,
+        mtime_ns,
+        dev,
+        ino,
+        ctime_ns,
+    }
+}
+
+fn stamp_matches_clean(
+    stamp: &FileStamp,
+    stored: (i64, i64, i64, i64, i64),
+    racy_cutoff_ns: i64,
+) -> bool {
+    cfg!(unix)
+        && i64::try_from(stamp.size).ok() == Some(stored.0)
+        && stamp.mtime_ns == stored.1
+        && stamp.dev == stored.2
+        && stamp.ino == stored.3
+        && stamp.ctime_ns == stored.4
+        && stamp.mtime_ns < racy_cutoff_ns
+        && stamp.ctime_ns < racy_cutoff_ns
+}
+
+fn watermark_con(con: &Connection, key: &str) -> Result<Option<Watermark>> {
+    Ok(con
+        .prepare_cached(
+            "SELECT mode,byte_offset,tail_hash,source_version,next_seq,scope,started_at,input_tokens,output_tokens
+             FROM watermarks WHERE source_key=?",
+        )?
+        .query_row([key], |row| {
+            Ok(Watermark {
+                mode: row.get(0)?,
+                offset: row.get::<_, i64>(1)?.max(0) as u64,
+                tail: row.get(2)?,
+                version: row.get(3)?,
+                seq: row.get(4)?,
+                scope: row.get(5)?,
+                started_at: row.get(6)?,
+                tokens: [row.get(7)?, row.get(8)?],
+            })
+        })
+        .optional()?)
+}
+
+fn session_host_con(con: &Connection, session_id: &str, host: &str) -> Result<Option<String>> {
+    Ok(con
+        .prepare_cached("SELECT source_key FROM session_hosts WHERE session_id=? AND host=?")?
+        .query_row(params![session_id, host], |row| row.get(0))
+        .optional()?)
+}
+
+fn source_stat_con(con: &Connection, key: &str) -> Result<Option<SourceStat>> {
+    Ok(con
+        .prepare_cached(
+            "SELECT size,mtime_ns,dev,ino,ctime_ns,full_size,full_mtime_ns,full_dev,full_ino,full_ctime_ns,full_tail_hash,max_step_index
+             FROM source_stats WHERE source_key=?",
+        )?
+        .query_row([key], |row| {
+            Ok(SourceStat {
+                size: row.get(0)?,
+                mtime_ns: row.get(1)?,
+                dev: row.get(2)?,
+                ino: row.get(3)?,
+                ctime_ns: row.get(4)?,
+                full_size: row.get(5)?,
+                full_mtime_ns: row.get(6)?,
+                full_dev: row.get(7)?,
+                full_ino: row.get(8)?,
+                full_ctime_ns: row.get(9)?,
+                full_tail_hash: row.get(10)?,
+                max_step_index: row.get(11)?,
+            })
+        })
+        .optional()?)
+}
+
+fn upsert_source_stat(con: &Connection, key: &str, stat: &SourceStat) -> Result<()> {
+    con.prepare_cached(
+        "INSERT INTO source_stats(source_key,size,mtime_ns,dev,ino,ctime_ns,full_size,full_mtime_ns,full_dev,full_ino,full_ctime_ns,full_tail_hash,max_step_index)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(source_key) DO UPDATE SET
+           size=excluded.size,
+           mtime_ns=excluded.mtime_ns,
+           dev=excluded.dev,
+           ino=excluded.ino,
+           ctime_ns=excluded.ctime_ns,
+           full_size=excluded.full_size,
+           full_mtime_ns=excluded.full_mtime_ns,
+           full_dev=excluded.full_dev,
+           full_ino=excluded.full_ino,
+           full_ctime_ns=excluded.full_ctime_ns,
+           full_tail_hash=excluded.full_tail_hash,
+           max_step_index=excluded.max_step_index",
+    )?
+    .execute(params![
+        key,
+        stat.size,
+        stat.mtime_ns,
+        stat.dev,
+        stat.ino,
+        stat.ctime_ns,
+        stat.full_size,
+        stat.full_mtime_ns,
+        stat.full_dev,
+        stat.full_ino,
+        stat.full_ctime_ns,
+        stat.full_tail_hash,
+        stat.max_step_index,
+    ])?;
+    Ok(())
 }
 
 fn tail(file: &mut File, offset: u64) -> Result<Vec<u8>> {
@@ -150,9 +432,9 @@ fn record_events(
     let encoded = record.to_string();
     let mut local = CopySet::default();
     local.merge(metadata_copies);
-    local.collect(&encoded);
+    local.collect_json(&encoded);
     copies.merge(&local);
-    let record = local.matcher().scrub_json(&encoded);
+    let record = local.matcher().scrub_json_value(&encoded, record);
     let mut events: Vec<Event> = match harness {
         "codex" => codex::completed_event(&record)
             .or_else(|| codex::codex_event(&record))
@@ -228,13 +510,18 @@ fn collect_event(copies: &mut CopySet, event: &Event) {
         }
     }
     for value in [&event.input, &event.git].into_iter().flatten() {
-        copies.collect(&value.to_string());
+        copies.collect_json(&value.to_string());
     }
 }
 
-fn clean_event(copies: &CopySet, event: &mut Event) {
-    let matcher = copies.matcher();
-    event.text = matcher.scrub(&event.text);
+fn clean_field(matcher: &crate::scrub::Matcher<'_>, value: &mut String) {
+    if let std::borrow::Cow::Owned(clean) = matcher.scrub_cow(value) {
+        *value = clean;
+    }
+}
+
+fn clean_event(matcher: &crate::scrub::Matcher<'_>, event: &mut Event) {
+    clean_field(matcher, &mut event.text);
     for v in [
         &mut event.name,
         &mut event.id,
@@ -245,16 +532,16 @@ fn clean_event(copies: &CopySet, event: &mut Event) {
     .into_iter()
     .flatten()
     {
-        *v = matcher.scrub(v);
+        clean_field(matcher, v);
     }
     for (path, op) in &mut event.files {
-        *path = matcher.scrub(path);
-        *op = matcher.scrub(op);
+        clean_field(matcher, path);
+        clean_field(matcher, op);
     }
     for (name, path) in &mut event.skills {
-        *name = matcher.scrub(name);
+        clean_field(matcher, name);
         if let Some(path) = path {
-            *path = matcher.scrub(path);
+            clean_field(matcher, path);
         }
     }
     for value in [&mut event.input, &mut event.git].into_iter().flatten() {
@@ -886,7 +1173,7 @@ fn extract_commit_shas(text: &str) -> Vec<String> {
 }
 
 struct SessionWriter<'a> {
-    tx: &'a Transaction<'a>,
+    tx: &'a Connection,
     host: &'a str,
     session_id: &'a str,
     source_key: &'a str,
@@ -1048,14 +1335,18 @@ fn events_as_batch(
     native: &str,
     metadata_copies: &mut CopySet,
 ) -> Result<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
     let mut copies = CopySet::default();
     copies.merge(&writer.metadata_copies);
     for event in &events {
         collect_event(&mut copies, event);
     }
     metadata_copies.merge(&copies);
+    let matcher = copies.matcher();
     for (block, event) in events.iter_mut().enumerate() {
-        clean_event(&copies, event);
+        clean_event(&matcher, event);
         writer.record(std::mem::take(event), native, block)?;
     }
     Ok(())
@@ -1065,16 +1356,91 @@ fn digest_window(window: &[u8]) -> String {
     sha256_hex(&window[window.len().saturating_sub(TAIL as usize)..])
 }
 
+struct FullExpand<'a> {
+    path: Option<&'a Path>,
+    tail: Option<&'a HashMap<i64, Value>>,
+    expected_hash: Option<&'a str>,
+    max_step_index: Option<i64>,
+}
+
+type FullStat = (FileStamp, Option<String>);
+
+struct StreamedLines {
+    mark: Watermark,
+    max_step_index: Option<i64>,
+    full_stat: Option<FullStat>,
+}
+
+fn read_full_snapshot(
+    ctx: &Context,
+    full_path: &Path,
+    load_steps: bool,
+) -> Result<(HashMap<i64, Value>, FileStamp, String)> {
+    let file = File::open(full_path)?;
+    let mut stamp = file_stamp(&file.metadata()?);
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut steps = HashMap::new();
+    let mut line = Vec::new();
+    let mut consumed = 0u64;
+    let mut verified = true;
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&line);
+        let offset = consumed;
+        consumed += n as u64;
+        let terminated = line.ends_with(b"\n");
+        if !terminated {
+            verified = false;
+        }
+        if load_steps {
+            match jsonl::decode(&line) {
+                Ok(record) => {
+                    if let Some(idx) = record["step_index"].as_i64() {
+                        steps.insert(idx, record);
+                    }
+                }
+                Err(_) if line.iter().all(u8::is_ascii_whitespace) => {}
+                Err(_) => {
+                    verified = false;
+                    if terminated {
+                        ctx.malformed_record(
+                            Some("antigravity"),
+                            full_path,
+                            offset,
+                            "malformed JSONL record",
+                        );
+                    }
+                }
+            }
+        } else if !line.iter().all(u8::is_ascii_whitespace) && jsonl::validate(&line).is_err() {
+            verified = false;
+        }
+    }
+    let end_stamp = file_stamp(&reader.into_inner().metadata()?);
+    if consumed != stamp.size || stamp != end_stamp {
+        verified = false;
+        stamp.size = consumed;
+    }
+    let digest = format!("{:x}", hasher.finalize());
+    let tagged = format!("{}:{digest}", if verified { "f" } else { "u" });
+    Ok((steps, stamp, tagged))
+}
+
 fn stream_lines(
     ctx: &Context,
     writer: &mut SessionWriter<'_>,
     mut reader: Box<dyn BufRead>,
-    full_steps: Option<&Path>,
+    mut expand: FullExpand<'_>,
     mut mark: Watermark,
     mut window: Vec<u8>,
     metadata_copies: &mut CopySet,
-) -> Result<Watermark> {
-    let mut step_cache = None;
+) -> Result<Option<StreamedLines>> {
+    let mut full_snapshot: Option<(HashMap<i64, Value>, FileStamp, String)> = None;
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -1100,14 +1466,44 @@ fn stream_lines(
                 if writer.harness == "claude" && claude::unparsed_delivery(&record) {
                     writer.unparsed_deliveries += 1;
                 }
+                if writer.harness == "antigravity"
+                    && let Some(idx) = record["step_index"].as_i64()
+                {
+                    expand.max_step_index = Some(expand.max_step_index.map_or(idx, |m| m.max(idx)));
+                }
                 let id = if writer.harness == "claude" {
                     opt_s(&record, "uuid")
                 } else {
                     opt_s(&record, "id")
                 };
                 let native = id.unwrap_or_else(|| format!("byte:{offset}"));
-                let record = if full_steps.is_some() {
-                    antigravity::expand_step(ctx, full_steps, &mut step_cache, record)
+                let record = if let Some(full_path) = expand.path
+                    && antigravity::needs_expansion(&record)
+                {
+                    if let Some(tail_steps) = expand.tail {
+                        let Some(idx) = record["step_index"].as_i64() else {
+                            return Ok(None);
+                        };
+                        if !tail_steps.contains_key(&idx) {
+                            return Ok(None);
+                        }
+                        antigravity::expand_step_from_map(tail_steps, record)
+                    } else {
+                        if full_snapshot.is_none() {
+                            let (steps, st, tagged) = read_full_snapshot(ctx, full_path, true)?;
+                            if expand
+                                .expected_hash
+                                .is_some_and(|want| want != tagged.as_str())
+                            {
+                                return Ok(None);
+                            }
+                            full_snapshot = Some((steps, st, tagged));
+                        }
+                        antigravity::expand_step_from_map(
+                            &full_snapshot.as_ref().unwrap().0,
+                            record,
+                        )
+                    }
                 } else {
                     record
                 };
@@ -1144,7 +1540,12 @@ fn stream_lines(
     if mark.mode == "jsonl" {
         mark.tail = digest_window(&window);
     }
-    Ok(mark)
+    let full_stat = full_snapshot.map(|(_, st, hash)| (st, Some(hash)));
+    Ok(Some(StreamedLines {
+        mark,
+        max_step_index: expand.max_step_index,
+        full_stat,
+    }))
 }
 
 fn sql_events(
@@ -1218,128 +1619,778 @@ fn delivery_gaps(con: &Connection, host: &str, seen: &HashSet<String>) -> Result
         .sum())
 }
 
-fn sync_session(
+fn revision_matches(old_version: &str, revision: &str, harness: &str) -> bool {
+    let old_prefix = old_version
+        .rsplit_once(':')
+        .map_or("", |(prefix, _)| prefix);
+    let want = revision.trim_end_matches(':');
+    if old_prefix == want {
+        return true;
+    }
+    harness == "antigravity" && want == "expanded" && old_prefix.starts_with("expanded:")
+}
+
+fn version_matches(old_version: &str, revision: &str, base_version: &str, harness: &str) -> bool {
+    if old_version.len() == revision.len() + base_version.len()
+        && old_version.starts_with(revision)
+        && old_version.ends_with(base_version)
+    {
+        return true;
+    }
+    if harness == "antigravity"
+        && revision == "expanded:"
+        && let Some(rest) = old_version.strip_prefix("expanded:")
+        && let Some((_, old_base)) = rest.split_once(':')
+    {
+        return old_base == base_version;
+    }
+    false
+}
+
+fn legacy_full_hash(old_version: &str) -> Option<&str> {
+    let rest = old_version.strip_prefix("expanded:")?;
+    let (hash, _) = rest.split_once(':')?;
+    (!hash.is_empty()).then_some(hash)
+}
+
+fn file_tail_hash(path: &Path, offset: u64) -> Result<String> {
+    let mut file = File::open(path)?;
+    Ok(sha256_hex(&tail(&mut file, offset)?))
+}
+
+fn file_sha256(path: &Path) -> Result<(u64, String)> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((total, format!("{:x}", hasher.finalize())))
+}
+
+fn stamp_changed_at_same_size(stamp: &FileStamp, stat: Option<&SourceStat>) -> bool {
+    let Some(prev) = stat else {
+        return false;
+    };
+    let Ok(size_i64) = i64::try_from(stamp.size) else {
+        return true;
+    };
+    if prev.size != size_i64 {
+        return false;
+    }
+    prev.mtime_ns != stamp.mtime_ns
+        || prev.dev != stamp.dev
+        || prev.ino != stamp.ino
+        || prev.ctime_ns != stamp.ctime_ns
+}
+
+fn identity_changed(stamp: &FileStamp, stat: Option<&SourceStat>) -> bool {
+    stat.is_some_and(|prev| prev.dev != stamp.dev || prev.ino != stamp.ino)
+}
+
+struct FullAppend {
+    steps: HashMap<i64, Value>,
+    stamp: FileStamp,
+    tail_hash: Option<String>,
+    prev_max_step: i64,
+}
+
+enum FullState {
+    None,
+    Unchanged {
+        stamp: FileStamp,
+        tail_hash: Option<String>,
+        max_step: Option<i64>,
+    },
+    Appended(FullAppend),
+    Replaced,
+}
+
+fn read_full_append(
+    full: &Path,
+    prev_size: u64,
+    prev_sha256: &str,
+    prev_max_step: i64,
+) -> Result<Option<FullAppend>> {
+    let file = File::open(full)?;
+    let stamp_start = file_stamp(&file.metadata()?);
+    if stamp_start.size <= prev_size {
+        return Ok(None);
+    }
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut remaining = prev_size;
+    let mut buf = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        let n = reader.read(&mut buf[..want])?;
+        if n == 0 {
+            return Ok(None);
+        }
+        hasher.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    if format!("{:x}", hasher.clone().finalize()) != prev_sha256 {
+        return Ok(None);
+    }
+    let mut steps = HashMap::new();
+    let mut line = Vec::new();
+    let mut consumed = prev_size;
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line)?;
+        if n == 0 {
+            break;
+        }
+        if !line.ends_with(b"\n") {
+            return Ok(None);
+        }
+        hasher.update(&line);
+        match jsonl::decode(&line) {
+            Ok(record) => {
+                let Some(idx) = record["step_index"].as_i64() else {
+                    return Ok(None);
+                };
+                if idx <= prev_max_step {
+                    return Ok(None);
+                }
+                steps.insert(idx, record);
+            }
+            Err(_) if line.iter().all(u8::is_ascii_whitespace) => {}
+            Err(_) => return Ok(None),
+        }
+        consumed += n as u64;
+    }
+    let stamp_end = file_stamp(&reader.into_inner().metadata()?);
+    if consumed != stamp_start.size || stamp_start != stamp_end {
+        return Ok(None);
+    }
+    let tail_hash = Some(format!("f:{:x}", hasher.finalize()));
+    Ok(Some(FullAppend {
+        steps,
+        stamp: stamp_end,
+        tail_hash,
+        prev_max_step,
+    }))
+}
+
+fn check_full_steps(
     ctx: &Context,
-    tx: &Transaction<'_>,
-    adapter: &dyn StoreAdapter,
+    full_path: &Path,
+    old: &Watermark,
+    stat: Option<&SourceStat>,
+    racy_cutoff_ns: i64,
+) -> Result<FullState> {
+    let meta = full_path.metadata()?;
+    let stamp = file_stamp(&meta);
+    if let Some(stat) = stat
+        && let (Some(fs), Some(fm), Some(fd), Some(fi), Some(fc)) = (
+            stat.full_size,
+            stat.full_mtime_ns,
+            stat.full_dev,
+            stat.full_ino,
+            stat.full_ctime_ns,
+        )
+    {
+        if stamp_matches_clean(&stamp, (fs, fm, fd, fi, fc), racy_cutoff_ns)
+            && stat
+                .full_tail_hash
+                .as_deref()
+                .is_some_and(|h| h.starts_with("f:") || h.starts_with("u:"))
+        {
+            return Ok(FullState::Unchanged {
+                stamp,
+                tail_hash: stat.full_tail_hash.clone(),
+                max_step: stat.max_step_index,
+            });
+        }
+        if fs >= 0
+            && let Some(prev_hash) = stat.full_tail_hash.as_deref()
+        {
+            let prev_size_u64 = fs as u64;
+            let raw_prev = prev_hash
+                .strip_prefix("f:")
+                .or_else(|| prev_hash.strip_prefix("u:"));
+            if prev_size_u64 == stamp.size {
+                if fm == stamp.mtime_ns
+                    && fd == stamp.dev
+                    && fi == stamp.ino
+                    && fc == stamp.ctime_ns
+                    && raw_prev.is_some_and(|raw| {
+                        file_sha256(full_path).is_ok_and(|(sz, cur)| sz == stamp.size && cur == raw)
+                    })
+                {
+                    return Ok(FullState::Unchanged {
+                        stamp,
+                        tail_hash: Some(prev_hash.to_owned()),
+                        max_step: stat.max_step_index,
+                    });
+                }
+                return Ok(FullState::Replaced);
+            }
+            if prev_size_u64 < stamp.size
+                && fd == stamp.dev
+                && fi == stamp.ino
+                && let Some(verified_hash) = prev_hash.strip_prefix("f:")
+                && let Some(prev_max) = stat.max_step_index
+                && let Some(appended) =
+                    read_full_append(full_path, prev_size_u64, verified_hash, prev_max)?
+            {
+                return Ok(FullState::Appended(appended));
+            }
+            return Ok(FullState::Replaced);
+        }
+    }
+    if let Some(old_hash) = legacy_full_hash(&old.version)
+        && latest_source(&Value::Null, Some(full_path))? == old_hash
+    {
+        let (_, fstamp, tagged) = read_full_snapshot(ctx, full_path, false)?;
+        if fstamp.size == stamp.size && tagged.starts_with("f:") {
+            return Ok(FullState::Unchanged {
+                stamp: fstamp,
+                tail_hash: Some(tagged),
+                max_step: None,
+            });
+        }
+    }
+    Ok(FullState::Replaced)
+}
+
+struct PreparedSession {
+    session_id: String,
+    key: String,
+    mode: &'static str,
+    transcript: Option<PathBuf>,
+    full_steps: Option<PathBuf>,
+    full_tail: Option<HashMap<i64, Value>>,
+    version: String,
+    started_at: Option<String>,
+    previous: Option<String>,
+    old: Option<Watermark>,
+    file: Option<File>,
+    stamp: FileStamp,
+    compressed_tail: String,
+    window: Vec<u8>,
+    append: bool,
+    full_stat: Option<(FileStamp, Option<String>)>,
+    prev_max_step: Option<i64>,
+}
+
+struct PendingStat {
+    key: String,
+    expected_mark: Watermark,
+    expected_stat: Option<SourceStat>,
+    new_stat: SourceStat,
+}
+
+enum FastDecision {
+    Skip(Option<Box<PendingStat>>),
+    NeedsWrite,
+}
+
+fn check_fast_skip(
+    ctx: &Context,
+    cache: &SyncCache,
+    harness: &str,
     row: &Session,
     host: &str,
     scope: &str,
     full: bool,
-) -> Result<bool> {
-    let harness = adapter.name();
+) -> Result<FastDecision> {
     let raw_id = s(row, "id");
     if raw_id.is_empty() {
-        return Ok(false);
+        return Ok(FastDecision::Skip(None));
+    }
+    if full {
+        return Ok(FastDecision::NeedsWrite);
     }
     let session_id = crate::scrub::scrub(raw_id);
     let key = sha256_hex(format!("{host}|{harness}|{}|{raw_id}", s(row, "home")).as_bytes());
-    let old = watermark(tx, &key)?;
+    let Some(old_mark) = cache.watermarks.get(&key) else {
+        return Ok(FastDecision::NeedsWrite);
+    };
+    if cache
+        .session_hosts
+        .get(&session_id)
+        .is_some_and(|owner| owner != &key)
+    {
+        return Ok(FastDecision::NeedsWrite);
+    }
+    let stat = cache.source_stats.get(&key);
     let source = ctx.expand(s(row, "path"));
     let transcript = matches!(harness, "claude" | "codex" | "grok" | "antigravity")
         .then(|| jsonl::locate(&source));
+    let mut stamp = FileStamp {
+        size: 0,
+        mtime_ns: 0,
+        dev: 0,
+        ino: 0,
+        ctime_ns: i64::MAX,
+    };
     let mode = if let Some(real) = &transcript {
-        if !real.is_file() {
-            if harness == "codex" {
-                // A state database can outlive a pruned rollout.
-                "metadata"
-            } else {
-                bail!("transcript is unavailable");
+        match real.metadata() {
+            Ok(meta) if meta.is_file() => {
+                stamp = file_stamp(&meta);
+                if jsonl::is_compressed(real) {
+                    "compressed"
+                } else {
+                    "jsonl"
+                }
             }
-        } else if jsonl::is_compressed(real) {
-            "compressed"
-        } else {
-            "jsonl"
+            _ => {
+                if harness == "codex" {
+                    "metadata"
+                } else {
+                    bail!("transcript is unavailable");
+                }
+            }
         }
     } else {
         "sqlite"
     };
+    if mode == "metadata" && old_mark.mode != "metadata" {
+        return Ok(FastDecision::Skip(None));
+    }
     let full_steps = (harness == "antigravity")
         .then(|| antigravity::full_transcript(&source))
         .flatten();
-    let version = latest_source(row, transcript.as_deref().filter(|_| mode == "compressed"))?;
+    let base_version = latest_source(row, transcript.as_deref().filter(|_| mode == "compressed"))?;
     let revision = match (harness, full_steps.as_deref()) {
-        ("claude", _) => claude::PARSER_REVISION.to_owned(),
-        ("antigravity", Some(full)) => {
-            format!("expanded:{}:", latest_source(&Value::Null, Some(full))?)
-        }
-        _ => String::new(),
+        ("claude", _) => claude::PARSER_REVISION,
+        ("antigravity", Some(_)) => "expanded:",
+        _ => "",
     };
-    let version = format!("{revision}{version}");
-    let previous: Option<String> = tx
-        .query_row(
-            "SELECT source_key FROM session_hosts WHERE session_id=? AND host=?",
-            params![session_id, host],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let started_at = parse_ts(&row["started"]).map(iso);
+    let scope_changed = old_mark.scope != scope || old_mark.started_at != started_at;
+    if scope_changed
+        || old_mark.mode != mode
+        || !revision_matches(&old_mark.version, revision, harness)
+        || !version_matches(&old_mark.version, revision, &base_version, harness)
+    {
+        return Ok(FastDecision::NeedsWrite);
+    }
+    if mode == "sqlite" || mode == "metadata" {
+        return Ok(if old_mark.tail.is_empty() {
+            FastDecision::Skip(None)
+        } else {
+            FastDecision::NeedsWrite
+        });
+    }
+    let stamp_size_i64 = i64::try_from(stamp.size)?;
+    if mode == "compressed" {
+        if stat.is_some_and(|s| {
+            stamp_matches_clean(
+                &stamp,
+                (s.size, s.mtime_ns, s.dev, s.ino, s.ctime_ns),
+                cache.racy_cutoff_ns,
+            )
+        }) {
+            return Ok(FastDecision::Skip(None));
+        }
+        if stamp_changed_at_same_size(&stamp, stat) || identity_changed(&stamp, stat) {
+            return Ok(FastDecision::NeedsWrite);
+        }
+        let compressed_tail = file_tail_hash(transcript.as_ref().unwrap(), stamp.size)?;
+        if old_mark.tail == compressed_tail {
+            let new_stat = SourceStat {
+                size: stamp_size_i64,
+                mtime_ns: stamp.mtime_ns,
+                dev: stamp.dev,
+                ino: stamp.ino,
+                ctime_ns: stamp.ctime_ns,
+                full_size: None,
+                full_mtime_ns: None,
+                full_dev: None,
+                full_ino: None,
+                full_ctime_ns: None,
+                full_tail_hash: None,
+                max_step_index: None,
+            };
+            let pending = (stat != Some(&new_stat)).then(|| {
+                Box::new(PendingStat {
+                    key,
+                    expected_mark: old_mark.clone(),
+                    expected_stat: stat.cloned(),
+                    new_stat,
+                })
+            });
+            return Ok(FastDecision::Skip(pending));
+        }
+        return Ok(FastDecision::NeedsWrite);
+    }
+    if old_mark.offset != stamp.size
+        || stamp_changed_at_same_size(&stamp, stat)
+        || identity_changed(&stamp, stat)
+    {
+        return Ok(FastDecision::NeedsWrite);
+    }
+    let full_state = if let Some(full_path) = &full_steps {
+        check_full_steps(ctx, full_path, old_mark, stat, cache.racy_cutoff_ns)?
+    } else {
+        FullState::None
+    };
+    if matches!(full_state, FullState::None | FullState::Unchanged { .. })
+        && stat.is_some_and(|s| {
+            stamp_matches_clean(
+                &stamp,
+                (s.size, s.mtime_ns, s.dev, s.ino, s.ctime_ns),
+                cache.racy_cutoff_ns,
+            )
+        })
+    {
+        return Ok(FastDecision::Skip(None));
+    }
+    let mut file = File::open(transcript.as_ref().unwrap())?;
+    let meta = file.metadata()?;
+    stamp = file_stamp(&meta);
+    if old_mark.offset != stamp.size
+        || stamp_changed_at_same_size(&stamp, stat)
+        || identity_changed(&stamp, stat)
+    {
+        return Ok(FastDecision::NeedsWrite);
+    }
+    let window = tail(&mut file, old_mark.offset)?;
+    if sha256_hex(&window) != old_mark.tail {
+        return Ok(FastDecision::NeedsWrite);
+    }
+    let stamp_size_i64 = i64::try_from(stamp.size)?;
+    match full_state {
+        FullState::None => {
+            let new_stat = SourceStat {
+                size: stamp_size_i64,
+                mtime_ns: stamp.mtime_ns,
+                dev: stamp.dev,
+                ino: stamp.ino,
+                ctime_ns: stamp.ctime_ns,
+                full_size: None,
+                full_mtime_ns: None,
+                full_dev: None,
+                full_ino: None,
+                full_ctime_ns: None,
+                full_tail_hash: None,
+                max_step_index: stat.and_then(|s| s.max_step_index),
+            };
+            let pending = (stat != Some(&new_stat)).then(|| {
+                Box::new(PendingStat {
+                    key,
+                    expected_mark: old_mark.clone(),
+                    expected_stat: stat.cloned(),
+                    new_stat,
+                })
+            });
+            Ok(FastDecision::Skip(pending))
+        }
+        FullState::Unchanged {
+            stamp: fstamp,
+            tail_hash,
+            max_step,
+        } => {
+            let new_stat = SourceStat {
+                size: stamp_size_i64,
+                mtime_ns: stamp.mtime_ns,
+                dev: stamp.dev,
+                ino: stamp.ino,
+                ctime_ns: stamp.ctime_ns,
+                full_size: Some(i64::try_from(fstamp.size)?),
+                full_mtime_ns: Some(fstamp.mtime_ns),
+                full_dev: Some(fstamp.dev),
+                full_ino: Some(fstamp.ino),
+                full_ctime_ns: Some(fstamp.ctime_ns),
+                full_tail_hash: tail_hash,
+                max_step_index: max_step,
+            };
+            let pending = (stat != Some(&new_stat)).then(|| {
+                Box::new(PendingStat {
+                    key,
+                    expected_mark: old_mark.clone(),
+                    expected_stat: stat.cloned(),
+                    new_stat,
+                })
+            });
+            Ok(FastDecision::Skip(pending))
+        }
+        FullState::Appended(_) => Ok(FastDecision::Skip(None)),
+        FullState::Replaced => Ok(FastDecision::NeedsWrite),
+    }
+}
+
+fn prepare_locked(
+    target: &BatchTarget<'_>,
+    tx: &Connection,
+    row: &Session,
+    scope: &str,
+    racy_cutoff_ns: i64,
+    force_full: bool,
+) -> Result<Option<PreparedSession>> {
+    let ctx = target.ctx;
+    let harness = target.adapter.name();
+    let host = target.host;
+    let full = target.full || force_full;
+    let raw_id = s(row, "id");
+    if raw_id.is_empty() {
+        return Ok(None);
+    }
+    let session_id = crate::scrub::scrub(raw_id);
+    let key = sha256_hex(format!("{host}|{harness}|{}|{raw_id}", s(row, "home")).as_bytes());
+    let old = watermark_con(tx, &key)?;
+    let stat = source_stat_con(tx, &key)?;
+    let previous = session_host_con(tx, &session_id, host)?;
+    let source = ctx.expand(s(row, "path"));
+    let transcript = matches!(harness, "claude" | "codex" | "grok" | "antigravity")
+        .then(|| jsonl::locate(&source));
+    let mut stamp = FileStamp {
+        size: 0,
+        mtime_ns: 0,
+        dev: 0,
+        ino: 0,
+        ctime_ns: i64::MAX,
+    };
+    let mode = if let Some(real) = &transcript {
+        match real.metadata() {
+            Ok(meta) if meta.is_file() => {
+                stamp = file_stamp(&meta);
+                if jsonl::is_compressed(real) {
+                    "compressed"
+                } else {
+                    "jsonl"
+                }
+            }
+            _ => {
+                if harness == "codex" {
+                    "metadata"
+                } else {
+                    bail!("transcript is unavailable");
+                }
+            }
+        }
+    } else {
+        "sqlite"
+    };
+    if mode == "metadata" && old.as_ref().is_some_and(|mark| mark.mode != "metadata") {
+        return Ok(None);
+    }
+    let full_steps = (harness == "antigravity")
+        .then(|| antigravity::full_transcript(&source))
+        .flatten();
+    let base_version = latest_source(row, transcript.as_deref().filter(|_| mode == "compressed"))?;
+    let revision = match (harness, full_steps.as_deref()) {
+        ("claude", _) => claude::PARSER_REVISION,
+        ("antigravity", Some(_)) => "expanded:",
+        _ => "",
+    };
+    let version = format!("{revision}{base_version}");
     let started_at = parse_ts(&row["started"]).map(iso);
     let scope_changed = old
         .as_ref()
         .is_some_and(|old| old.scope != scope || old.started_at != started_at);
-    let mut file = if mode == "jsonl" {
-        Some(File::open(transcript.as_ref().unwrap())?)
-    } else {
-        None
-    };
-    let compressed_tail = if mode == "compressed" {
-        let mut file = File::open(transcript.as_ref().unwrap())?;
-        let length = file.metadata()?.len();
-        sha256_hex(&tail(&mut file, length)?)
-    } else {
-        String::new()
-    };
-    let mut window = Vec::new();
-    let mut append = false;
-    if let Some(old) = &old
-        && !full
-        && !scope_changed
-        && old.mode == mode
-        && old
-            .version
-            .rsplit_once(':')
-            .map_or("", |(prefix, _)| prefix)
-            == revision.trim_end_matches(':')
-    {
-        if let Some(file) = &mut file {
-            let size = file.metadata()?.len();
-            if old.offset <= size {
-                window = tail(file, old.offset)?;
-                append = sha256_hex(&window) == old.tail;
-                if append && old.offset == size && old.version == version {
-                    return Ok(false);
-                }
+    let same_owner = previous.as_deref().is_none_or(|prev| prev == key);
+    let eligible = same_owner
+        && old.as_ref().is_some_and(|old| {
+            !full
+                && !scope_changed
+                && old.mode == mode
+                && revision_matches(&old.version, revision, harness)
+        });
+
+    if eligible {
+        let old_mark = old.as_ref().unwrap();
+        let same_version = version_matches(&old_mark.version, revision, &base_version, harness);
+        if mode == "sqlite" || mode == "metadata" {
+            if same_version && old_mark.tail.is_empty() {
+                return Ok(None);
             }
-        } else if old.version == version && old.tail == compressed_tail {
-            return Ok(false);
+        } else if mode == "compressed" {
+            let compressed_tail = file_tail_hash(transcript.as_ref().unwrap(), stamp.size)?;
+            let mutated_in_place = stamp_changed_at_same_size(&stamp, stat.as_ref())
+                || identity_changed(&stamp, stat.as_ref());
+            if same_version && !mutated_in_place && old_mark.tail == compressed_tail {
+                return Ok(None);
+            }
+            return Ok(Some(PreparedSession {
+                session_id,
+                key,
+                mode,
+                transcript,
+                full_steps,
+                full_tail: None,
+                version,
+                started_at,
+                previous,
+                old,
+                file: None,
+                stamp,
+                compressed_tail,
+                window: Vec::new(),
+                append: false,
+                full_stat: None,
+                prev_max_step: None,
+            }));
+        } else if mode == "jsonl" {
+            let full_state = if let Some(full_path) = &full_steps {
+                check_full_steps(ctx, full_path, old_mark, stat.as_ref(), racy_cutoff_ns)?
+            } else {
+                FullState::None
+            };
+            let mut file = File::open(transcript.as_ref().unwrap())?;
+            stamp = file_stamp(&file.metadata()?);
+            let mutated_in_place = stamp_changed_at_same_size(&stamp, stat.as_ref())
+                || identity_changed(&stamp, stat.as_ref());
+            let mut window = Vec::new();
+            let mut tail_ok = false;
+            if !mutated_in_place && old_mark.offset <= stamp.size {
+                window = tail(&mut file, old_mark.offset)?;
+                tail_ok = sha256_hex(&window) == old_mark.tail;
+            }
+            if tail_ok
+                && old_mark.offset == stamp.size
+                && same_version
+                && matches!(
+                    full_state,
+                    FullState::None | FullState::Unchanged { .. } | FullState::Appended(_)
+                )
+            {
+                return Ok(None);
+            }
+            let (append, full_tail, full_stat, prev_max_step) = match full_state {
+                FullState::None => (
+                    tail_ok,
+                    None,
+                    None,
+                    stat.as_ref().and_then(|s| s.max_step_index),
+                ),
+                FullState::Unchanged {
+                    stamp: fstamp,
+                    tail_hash,
+                    max_step,
+                } => (tail_ok, None, Some((fstamp, tail_hash)), max_step),
+                FullState::Appended(app) if tail_ok => (
+                    true,
+                    Some(app.steps),
+                    Some((app.stamp, app.tail_hash)),
+                    Some(app.prev_max_step),
+                ),
+                FullState::Appended(_) | FullState::Replaced => (false, None, None, None),
+            };
+            return Ok(Some(PreparedSession {
+                session_id,
+                key,
+                mode,
+                transcript,
+                full_steps,
+                full_tail,
+                version,
+                started_at,
+                previous,
+                old,
+                file: Some(file),
+                stamp,
+                compressed_tail: String::new(),
+                window,
+                append,
+                full_stat,
+                prev_max_step,
+            }));
         }
     }
-    // Preserve indexed history when state metadata remains after native pruning.
-    if mode == "metadata" && old.as_ref().is_some_and(|mark| mark.mode != "metadata") {
-        return Ok(false);
+
+    let mut file = None;
+    let mut compressed_tail = String::new();
+    if mode == "jsonl" {
+        let f = File::open(transcript.as_ref().unwrap())?;
+        stamp = file_stamp(&f.metadata()?);
+        file = Some(f);
+    } else if mode == "compressed" {
+        let mut f = File::open(transcript.as_ref().unwrap())?;
+        stamp = file_stamp(&f.metadata()?);
+        compressed_tail = sha256_hex(&tail(&mut f, stamp.size)?);
     }
+    Ok(Some(PreparedSession {
+        session_id,
+        key,
+        mode,
+        transcript,
+        full_steps,
+        full_tail: None,
+        version,
+        started_at,
+        previous,
+        old,
+        file,
+        stamp,
+        compressed_tail,
+        window: Vec::new(),
+        append: false,
+        full_stat: None,
+        prev_max_step: None,
+    }))
+}
+
+struct WrittenSession {
+    key: String,
+    session_id: String,
+    watermark: Watermark,
+    stat: Option<SourceStat>,
+    events_written: i64,
+}
+
+fn write_session(
+    ctx: &Context,
+    tx: &Connection,
+    adapter: &dyn StoreAdapter,
+    row: &Session,
+    host: &str,
+    scope: &str,
+    prep: PreparedSession,
+) -> Result<Option<WrittenSession>> {
+    let harness = adapter.name();
+    let PreparedSession {
+        session_id,
+        key,
+        mode,
+        transcript,
+        full_steps,
+        full_tail,
+        version,
+        started_at,
+        previous,
+        old,
+        file,
+        stamp,
+        compressed_tail,
+        mut window,
+        append,
+        full_stat,
+        prev_max_step,
+    } = prep;
     let replace = !append && previous.is_some();
     if replace {
-        tx.execute(
-            "DELETE FROM events WHERE session_id=? AND host=?",
-            params![session_id, host],
-        )?;
-        tx.execute(
-            "DELETE FROM delta_log WHERE session_id=? AND host=?",
-            params![session_id, host],
-        )?;
+        tx.prepare_cached("DELETE FROM events WHERE session_id=? AND host=?")?
+            .execute(params![session_id, host])?;
+        tx.prepare_cached("DELETE FROM delta_log WHERE session_id=? AND host=?")?
+            .execute(params![session_id, host])?;
         if let Some(old_key) = &previous
             && old_key != &key
         {
-            tx.execute("DELETE FROM watermarks WHERE source_key=?", [old_key])?;
+            tx.prepare_cached("DELETE FROM watermarks WHERE source_key=?")?
+                .execute([old_key])?;
+            tx.prepare_cached("DELETE FROM source_stats WHERE source_key=?")?
+                .execute([old_key])?;
         }
     }
-    tx.execute("INSERT INTO sessions(session_id,scope,host,harness) VALUES(?,?,?,?) ON CONFLICT(session_id) DO NOTHING",
-        params![session_id,scope,host,harness])?;
+    tx.prepare_cached(
+        "INSERT INTO sessions(session_id,scope,host,harness) VALUES(?,?,?,?) ON CONFLICT(session_id) DO NOTHING",
+    )?
+    .execute(params![session_id, scope, host, harness])?;
     let mut metadata_copies = CopySet::default();
     let mut metadata = row.clone();
     omit_blobs(&mut metadata);
-    metadata_copies.collect(&metadata.to_string());
+    metadata_copies.collect_json(&metadata.to_string());
     let seq = if append { old.as_ref().unwrap().seq } else { 0 };
     let mut writer = SessionWriter {
         tx,
@@ -1370,6 +2421,8 @@ fn sync_session(
         started_at: started_at.clone(),
         ..Watermark::default()
     };
+    let mut max_step_index = if append { prev_max_step } else { None };
+    let mut streamed_full_stat = None;
     if let Some(mut file) = file {
         if append {
             mark.offset = old.as_ref().unwrap().offset;
@@ -1377,25 +2430,52 @@ fn sync_session(
             file.seek(SeekFrom::Start(0))?;
             window.clear();
         }
-        mark = stream_lines(
+        let expected_hash = if append {
+            full_stat.as_ref().and_then(|(_, h)| h.as_deref())
+        } else {
+            None
+        };
+        let Some(streamed) = stream_lines(
             ctx,
             &mut writer,
             Box::new(BufReader::with_capacity(128 * 1024, file)),
-            full_steps.as_deref(),
+            FullExpand {
+                path: full_steps.as_deref(),
+                tail: full_tail.as_ref(),
+                expected_hash,
+                max_step_index,
+            },
             mark,
             window,
             &mut metadata_copies,
-        )?;
+        )?
+        else {
+            return Ok(None);
+        };
+        mark = streamed.mark;
+        max_step_index = streamed.max_step_index;
+        streamed_full_stat = streamed.full_stat;
     } else if mode == "compressed" {
-        mark = stream_lines(
+        let Some(streamed) = stream_lines(
             ctx,
             &mut writer,
             jsonl::open(transcript.as_ref().unwrap())?,
-            full_steps.as_deref(),
+            FullExpand {
+                path: full_steps.as_deref(),
+                tail: None,
+                expected_hash: None,
+                max_step_index,
+            },
             mark,
             Vec::new(),
             &mut metadata_copies,
-        )?;
+        )?
+        else {
+            return Ok(None);
+        };
+        mark = streamed.mark;
+        max_step_index = streamed.max_step_index;
+        streamed_full_stat = streamed.full_stat;
     } else if mode == "sqlite" {
         sql_events(adapter, ctx, row, &mut writer, &mut metadata_copies)?;
     }
@@ -1405,29 +2485,28 @@ fn sync_session(
         opt_s(&fields, "first_prompt").map(|text| metadata_copies.redact_truncated_tail(&text));
     let title = opt_s(&fields, "title").map(|text| metadata_copies.redact_truncated_tail(&text));
     let updated = parse_ts(&row["updated"]).map(iso);
-    let last: String = tx.query_row(
-        "SELECT coalesce(max(ts),?,?) FROM events WHERE session_id=? AND host=?",
-        params![
-            updated,
-            started_at.as_deref().unwrap_or(EPOCH),
-            session_id,
-            host
-        ],
-        |r| r.get(0),
-    )?;
-    tx.execute(
+    let last: String = tx
+        .prepare_cached("SELECT coalesce(max(ts),?,?) FROM events WHERE session_id=? AND host=?")?
+        .query_row(
+            params![
+                updated,
+                started_at.as_deref().unwrap_or(EPOCH),
+                session_id,
+                host
+            ],
+            |r| r.get(0),
+        )?;
+    tx.prepare_cached(
         "INSERT INTO session_hosts VALUES(?,?,?,?) ON CONFLICT(session_id,host)
         DO UPDATE SET source_key=excluded.source_key,last_ts=excluded.last_ts",
-        params![session_id, host, key, last],
-    )?;
-    // Native metadata can disagree between copies. Use the latest host copy,
-    // with host as a deterministic tie break. Counts describe the ingested events.
-    let canonical_host: String = tx.query_row(
-        "SELECT host FROM session_hosts WHERE session_id=?
+    )?
+    .execute(params![session_id, host, key, last])?;
+    let canonical_host: String = tx
+        .prepare_cached(
+            "SELECT host FROM session_hosts WHERE session_id=?
         ORDER BY last_ts DESC,host LIMIT 1",
-        [&session_id],
-        |r| r.get(0),
-    )?;
+        )?
+        .query_row([&session_id], |r| r.get(0))?;
     if canonical_host == host {
         let alias = if harness == "t3" {
             Some(session_id.clone())
@@ -1435,14 +2514,29 @@ fn sync_session(
             opt_s(&fields, "t3_thread")
         };
         let parent = opt_s(row, "parent").map(|id| crate::scrub::scrub(&id));
-        tx.execute(
+        tx.prepare_cached(
             "UPDATE sessions SET scope=?,host=?,harness=?,cwd=?,repo=?,branch=?,title=?,t3_thread_id=?,parent_session_id=?,
             started_at=?,updated_at=?,model=?,first_prompt=coalesce(?,(SELECT text FROM events
              WHERE session_id=sessions.session_id AND host=? AND role='prompt' ORDER BY seq LIMIT 1))
              WHERE session_id=?",
-            params![scope,host,harness,opt_s(&fields,"cwd"),opt_s(&fields,"repo"),opt_s(&fields,"branch"),
-            title,alias,parent,started_at,updated,opt_s(&fields,"model"),first_prompt,host,session_id],
-        )?;
+        )?
+        .execute(params![
+            scope,
+            host,
+            harness,
+            opt_s(&fields, "cwd"),
+            opt_s(&fields, "repo"),
+            opt_s(&fields, "branch"),
+            title,
+            alias,
+            parent,
+            started_at,
+            updated,
+            opt_s(&fields, "model"),
+            first_prompt,
+            host,
+            session_id
+        ])?;
     }
     let prior = if append {
         old.as_ref().unwrap().tokens
@@ -1462,40 +2556,116 @@ fn sync_session(
     if harness == "claude" {
         let counter = format!("delivery_gap:{host}:{session_id}");
         if !append {
-            tx.execute("DELETE FROM meta WHERE key=?", [&counter])?;
+            tx.prepare_cached("DELETE FROM meta WHERE key=?")?
+                .execute([&counter])?;
         }
         if writer.unparsed_deliveries > 0 {
-            tx.execute("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=meta.value+excluded.value",params![counter,writer.unparsed_deliveries])?;
+            tx.prepare_cached("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=meta.value+excluded.value")?
+                .execute(params![counter, writer.unparsed_deliveries])?;
         }
     }
-    tx.execute("INSERT INTO watermarks VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_key)
+    tx.prepare_cached(
+        "INSERT INTO watermarks VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_key)
         DO UPDATE SET mode=excluded.mode,byte_offset=excluded.byte_offset,tail_hash=excluded.tail_hash,
         source_version=excluded.source_version,next_seq=excluded.next_seq,scope=excluded.scope,
         started_at=excluded.started_at,input_tokens=excluded.input_tokens,output_tokens=excluded.output_tokens",
-        params![key,session_id,host,mark.mode,i64::try_from(mark.offset)?,mark.tail,mark.version,mark.seq,
-            mark.scope,mark.started_at,mark.tokens[0],mark.tokens[1]])?;
-    tx.execute(
+    )?
+    .execute(params![
+        key,
+        session_id,
+        host,
+        mark.mode,
+        i64::try_from(mark.offset)?,
+        mark.tail,
+        mark.version,
+        mark.seq,
+        mark.scope,
+        mark.started_at,
+        mark.tokens[0],
+        mark.tokens[1]
+    ])?;
+    let stat = if matches!(mode, "jsonl" | "compressed") {
+        let resolved_full = full_stat.or(streamed_full_stat);
+        let (full_size, full_mtime_ns, full_dev, full_ino, full_ctime_ns, full_tail_hash) =
+            if let Some((fstamp, fh)) = resolved_full {
+                (
+                    Some(i64::try_from(fstamp.size)?),
+                    Some(fstamp.mtime_ns),
+                    Some(fstamp.dev),
+                    Some(fstamp.ino),
+                    Some(fstamp.ctime_ns),
+                    fh,
+                )
+            } else if let Some(full_path) = &full_steps {
+                let (_, fstamp, fh) = read_full_snapshot(ctx, full_path, false)?;
+                (
+                    Some(i64::try_from(fstamp.size)?),
+                    Some(fstamp.mtime_ns),
+                    Some(fstamp.dev),
+                    Some(fstamp.ino),
+                    Some(fstamp.ctime_ns),
+                    Some(fh),
+                )
+            } else {
+                (None, None, None, None, None, None)
+            };
+        let s = SourceStat {
+            size: i64::try_from(stamp.size)?,
+            mtime_ns: stamp.mtime_ns,
+            dev: stamp.dev,
+            ino: stamp.ino,
+            ctime_ns: stamp.ctime_ns,
+            full_size,
+            full_mtime_ns,
+            full_dev,
+            full_ino,
+            full_ctime_ns,
+            full_tail_hash,
+            max_step_index,
+        };
+        upsert_source_stat(tx, &key, &s)?;
+        Some(s)
+    } else {
+        None
+    };
+    let (turn_count, tool_count, error_count): (i64, i64, i64) = tx
+        .prepare_cached(
+            "SELECT coalesce(sum(role='prompt'),0),
+                    coalesce(sum(role='tool_use'),0),
+                    coalesce(sum(is_error=1),0)
+             FROM events WHERE session_id=?1",
+        )?
+        .query_row([&session_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    tx.prepare_cached(
         "UPDATE sessions SET input_tokens=(SELECT coalesce(sum(input_tokens),0) FROM watermarks WHERE session_id=?1),
          output_tokens=(SELECT coalesce(sum(output_tokens),0) FROM watermarks WHERE session_id=?1),
-         turn_count=(SELECT count(*) FROM events WHERE session_id=?1 AND role='prompt'),
-         tool_count=(SELECT count(*) FROM events WHERE session_id=?1 AND role='tool_use'),
-         error_count=(SELECT count(*) FROM events WHERE session_id=?1 AND is_error=1)
-         WHERE session_id=?1", [&session_id])?;
-    tx.execute(
+         turn_count=?2, tool_count=?3, error_count=?4
+         WHERE session_id=?1",
+    )?
+    .execute(params![&session_id, turn_count, tool_count, error_count])?;
+    tx.prepare_cached(
         "INSERT INTO delta_log(session_id,host,op,first_seq,last_seq) VALUES(?,?,?,?,?)",
-        params![
-            session_id,
-            host,
-            if replace {
-                "events_replace"
-            } else {
-                "events_append"
-            },
-            seq,
-            mark.seq
-        ],
-    )?;
-    Ok(true)
+    )?
+    .execute(params![
+        session_id,
+        host,
+        if replace {
+            "events_replace"
+        } else {
+            "events_append"
+        },
+        seq,
+        mark.seq
+    ])?;
+    let events_written = (writer.seq - seq).max(0);
+    drop(writer);
+    Ok(Some(WrittenSession {
+        key,
+        session_id,
+        watermark: mark,
+        stat,
+        events_written,
+    }))
 }
 
 fn put_aliases(
@@ -1517,7 +2687,15 @@ fn put_aliases(
             (!id.is_empty()).then_some((id, edge))
         })
         .collect();
-    let tx = con.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut prior_by_thread: HashMap<String, Vec<Value>> = HashMap::new();
+    for row in sqlite::query(
+        con,
+        "SELECT * FROM t3_aliases ORDER BY t3_thread_id,provider,native_session_id",
+        &[],
+    )? {
+        let tid = s(&row, "t3_thread_id").to_owned();
+        prior_by_thread.entry(tid).or_default().push(row);
+    }
     let mut current = BTreeMap::<_, Vec<Value>>::new();
     for alias in aliases {
         current
@@ -1536,6 +2714,7 @@ fn put_aliases(
             .or_default()
             .push(json!({"provider":edge["provider"], "native_session_id":null}));
     }
+    let mut updates: Vec<(String, Option<String>, Vec<Value>)> = Vec::new();
     for (raw_thread, aliases) in current {
         let row = by_thread.get(raw_thread).copied().unwrap_or(&Value::Null);
         let edge = parents.get(raw_thread).copied().unwrap_or(&Value::Null);
@@ -1587,19 +2766,25 @@ fn put_aliases(
             (&a["provider"].as_str(), &a["native_session_id"].as_str())
                 .cmp(&(&b["provider"].as_str(), &b["native_session_id"].as_str()))
         });
-        let prior = sqlite::query(
-            &tx,
-            "SELECT * FROM t3_aliases WHERE t3_thread_id=? ORDER BY provider,native_session_id",
-            &[json!(thread)],
-        )?;
-        if prior == wanted {
+        let prior = prior_by_thread
+            .get(&thread)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if prior == wanted.as_slice() {
             continue;
         }
-        tx.execute("DELETE FROM t3_aliases WHERE t3_thread_id=?", [&thread])?;
+        updates.push((thread, parent, wanted));
+    }
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let tx = con.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for (thread, parent, wanted) in updates {
+        tx.prepare_cached("DELETE FROM t3_aliases WHERE t3_thread_id=?")?
+            .execute([&thread])?;
         for alias in wanted {
-            tx.execute(
-                "INSERT INTO t3_aliases VALUES(?,?,?,?,?,?,?,?,?)",
-                params![
+            tx.prepare_cached("INSERT INTO t3_aliases VALUES(?,?,?,?,?,?,?,?,?)")?
+                .execute(params![
                     s(&alias, "t3_thread_id"),
                     s(&alias, "provider"),
                     s(&alias, "native_session_id"),
@@ -1609,15 +2794,123 @@ fn put_aliases(
                     s(&alias, "scope"),
                     s(&alias, "parent_scope"),
                     opt_s(&alias, "updated_at")
-                ],
-            )?;
+                ])?;
         }
-        tx.execute(
+        tx.prepare_cached(
             "UPDATE sessions SET parent_session_id=? WHERE harness='t3' AND session_id=?",
-            params![parent, thread],
-        )?;
-        tx.execute("INSERT INTO delta_log(session_id,host,op,first_seq,last_seq) VALUES(?,?,'session_upsert',0,0)",
-            params![thread,machine])?;
+        )?
+        .execute(params![parent, thread])?;
+        tx.prepare_cached(
+            "INSERT INTO delta_log(session_id,host,op,first_seq,last_seq) VALUES(?,?,'session_upsert',0,0)",
+        )?
+        .execute(params![thread, machine])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn is_fatal_sqlite_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<rusqlite::Error>().is_some()
+        && !matches!(
+            error.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(e, _))
+                if matches!(
+                    e.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                )
+        )
+}
+
+struct BatchTarget<'a> {
+    ctx: &'a Context,
+    adapter: &'a dyn StoreAdapter,
+    rows: &'a [Session],
+    host: &'a str,
+    full: bool,
+}
+
+fn flush_batch(
+    target: &BatchTarget<'_>,
+    con: &mut Connection,
+    cache: &mut SyncCache,
+    batch: &mut Vec<(usize, &str)>,
+    counts: &mut (usize, usize),
+) -> Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let mut tx = con.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut tx_events = 0i64;
+    for (idx, scope) in batch.drain(..) {
+        let row = &target.rows[idx];
+        let mut force_full = false;
+        loop {
+            let diag_ckpt = target.ctx.diagnostic_checkpoint();
+            let sp = tx.savepoint()?;
+            let prep =
+                match prepare_locked(target, &sp, row, scope, cache.racy_cutoff_ns, force_full) {
+                    Ok(Some(prep)) => prep,
+                    Ok(None) => {
+                        sp.commit()?;
+                        break;
+                    }
+                    Err(error) => {
+                        drop(sp);
+                        if is_fatal_sqlite_error(&error) {
+                            return Err(error).context("write normalized session");
+                        }
+                        counts.1 += 1;
+                        break;
+                    }
+                };
+            match write_session(
+                target.ctx,
+                &sp,
+                target.adapter,
+                row,
+                target.host,
+                scope,
+                prep,
+            ) {
+                Ok(Some(written)) => {
+                    sp.commit()?;
+                    cache
+                        .watermarks
+                        .insert(written.key.clone(), written.watermark);
+                    cache
+                        .session_hosts
+                        .insert(written.session_id, written.key.clone());
+                    if let Some(s) = written.stat {
+                        cache.source_stats.insert(written.key, s);
+                    }
+                    counts.0 += 1;
+                    tx_events += written.events_written;
+                    if tx_events >= BATCH_EVENTS {
+                        tx.commit()?;
+                        tx = con.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        tx_events = 0;
+                    }
+                    break;
+                }
+                Ok(None) => {
+                    drop(sp);
+                    target.ctx.restore_diagnostics(diag_ckpt);
+                    if force_full {
+                        counts.1 += 1;
+                        break;
+                    }
+                    force_full = true;
+                }
+                Err(error) => {
+                    drop(sp);
+                    if is_fatal_sqlite_error(&error) {
+                        return Err(error).context("write normalized session");
+                    }
+                    counts.1 += 1;
+                    break;
+                }
+            }
+        }
     }
     tx.commit()?;
     Ok(())
@@ -1641,14 +2934,14 @@ pub fn sync(ctx: &Context, db: Option<&Path>, config: Option<&Path>, full: bool)
                 .is_some_and(|name| name.starts_with("find-index-")),
             "choose a normalized database path"
         );
-        // Validate existing stores on a read-only handle first. SQLite can
-        // otherwise create sidecars for an unrelated database before rejecting it.
         if canonical.metadata()?.len() != 0 {
             crate::sql_query::readonly(&canonical)?;
         }
     }
     let mut con = open_writer(&db)?;
     let machine = host(ctx);
+    let mut cache = SyncCache::load(&con, &machine)?;
+    let mut pending_stats: Vec<PendingStat> = Vec::new();
     let mut scanned = 0;
     let mut changed = 0;
     let mut coverage = BTreeMap::new();
@@ -1669,37 +2962,57 @@ pub fn sync(ctx: &Context, db: Option<&Path>, config: Option<&Path>, full: bool)
             continue;
         };
         let mut seen = HashSet::new();
-        let mut failed = 0;
-        for row in &mut rows {
-            if !seen.insert(s(row, "id").to_owned()) {
+        let mut counts = (changed, 0usize);
+        let mut batch: Vec<(usize, &str)> = Vec::new();
+        for idx in 0..rows.len() {
+            if !seen.insert(s(&rows[idx], "id").to_owned()) {
                 continue;
             }
             scanned += 1;
-            if row["repo"].is_null() {
-                row["repo"] = json!(repo_root(s(row, "cwd")));
+            if rows[idx]["repo"].is_null() {
+                rows[idx]["repo"] = json!(cache.repo_root(s(&rows[idx], "cwd")));
             }
-            let scope = config.classify(row);
-            let tx = con.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            match sync_session(ctx, &tx, adapter.as_ref(), row, &machine, scope, full) {
-                Ok(wrote) => {
-                    tx.commit()?;
-                    changed += usize::from(wrote);
+            let scope = config.classify(&rows[idx]);
+            match check_fast_skip(ctx, &cache, harness, &rows[idx], &machine, scope, full) {
+                Ok(FastDecision::Skip(stat)) => {
+                    if let Some(pending) = stat {
+                        cache
+                            .source_stats
+                            .insert(pending.key.clone(), pending.new_stat.clone());
+                        pending_stats.push(*pending);
+                    }
+                }
+                Ok(FastDecision::NeedsWrite) => {
+                    batch.push((idx, scope));
+                    if batch.len() >= BATCH_SESSIONS {
+                        let target = BatchTarget {
+                            ctx,
+                            adapter: adapter.as_ref(),
+                            rows: &rows,
+                            host: &machine,
+                            full,
+                        };
+                        flush_batch(&target, &mut con, &mut cache, &mut batch, &mut counts)?;
+                    }
                 }
                 Err(error) => {
-                    // An input can disappear or become busy while it is being
-                    // written. A database write failure must still fail sync.
-                    if error.downcast_ref::<rusqlite::Error>().is_some()
-                        && !matches!(error.downcast_ref::<rusqlite::Error>(),
-                        Some(rusqlite::Error::SqliteFailure(e,_)) if matches!(
-                            e.code,rusqlite::ErrorCode::DatabaseBusy|rusqlite::ErrorCode::DatabaseLocked
-                        ))
-                    {
+                    if is_fatal_sqlite_error(&error) {
                         return Err(error).context("write normalized session");
                     }
-                    failed += 1;
+                    counts.1 += 1;
                 }
             }
         }
+        let target = BatchTarget {
+            ctx,
+            adapter: adapter.as_ref(),
+            rows: &rows,
+            host: &machine,
+            full,
+        };
+        flush_batch(&target, &mut con, &mut cache, &mut batch, &mut counts)?;
+        changed = counts.0;
+        let mut failed = counts.1;
         if harness == "t3" {
             match T3::normalized_links(ctx) {
                 Ok((aliases, edges)) => {
@@ -1728,10 +3041,30 @@ pub fn sync(ctx: &Context, db: Option<&Path>, config: Option<&Path>, full: bool)
         coverage.insert(harness, stats);
     }
     ctx.normalized_sync.set(false);
-    con.execute(
-        "INSERT INTO meta VALUES('coverage',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        [serde_json::to_string(&coverage)?],
-    )?;
+    let coverage_json = serde_json::to_string(&coverage)?;
+    let existing_coverage: Option<String> = con
+        .query_row("SELECT value FROM meta WHERE key='coverage'", [], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let need_coverage = existing_coverage.as_deref() != Some(coverage_json.as_str());
+    if !pending_stats.is_empty() || need_coverage {
+        let tx = con.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for pending in &pending_stats {
+            if watermark_con(&tx, &pending.key)?.as_ref() == Some(&pending.expected_mark)
+                && source_stat_con(&tx, &pending.key)? == pending.expected_stat
+            {
+                upsert_source_stat(&tx, &pending.key, &pending.new_stat)?;
+            }
+        }
+        if need_coverage {
+            tx.execute(
+                "INSERT INTO meta VALUES('coverage',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [&coverage_json],
+            )?;
+        }
+        tx.commit()?;
+    }
     Ok(json!({"source":"local","coverage":coverage,"scanned":scanned,"changed":changed}))
 }
 
@@ -1890,5 +3223,15 @@ mod tests {
         assert!(extract_commit_shas("[main 123456] Too short").is_empty());
         assert!(extract_commit_shas("  [main deadbeef] Indented line").is_empty());
         assert!(extract_commit_shas(&format!("[main {}] Too long", "a".repeat(41))).is_empty());
+    }
+
+    #[test]
+    fn writer_keeps_full_synchronous_durability() {
+        let dir = tempfile::tempdir().unwrap();
+        let con = open_writer(&dir.path().join("traces.sqlite")).unwrap();
+        let sync: i64 = con
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sync, 2);
     }
 }

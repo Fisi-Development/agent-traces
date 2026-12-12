@@ -1,8 +1,8 @@
 //! Credential scrubber ported from Lore. See NOTICE for attribution.
-use aho_corasick::AhoCorasick;
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use regex::Regex;
 use serde_json::{Map, Value};
-use std::{collections::HashSet, sync::LazyLock};
+use std::{borrow::Cow, collections::HashSet, sync::LazyLock};
 
 const SECRET: &str = "[LORE-REDACTED:secret]";
 const ENCODED_SECRET: &str = r#""[LORE-REDACTED:secret]""#;
@@ -127,6 +127,37 @@ static PATTERNS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
     .collect()
 });
 
+struct NeedlePrefilter {
+    ac: AhoCorasick,
+    masks: Vec<u32>,
+}
+
+static PREFILTER: LazyLock<NeedlePrefilter> = LazyLock::new(|| {
+    let mut needles: Vec<String> = Vec::new();
+    let mut masks: Vec<u32> = Vec::new();
+    for (index, rule) in PATTERNS.iter().enumerate() {
+        let bit = 1u32 << index;
+        for &raw in rule.needles {
+            let needle = if raw == "sk-ant-" {
+                "sk-".to_owned()
+            } else {
+                raw.to_ascii_lowercase()
+            };
+            if let Some(pos) = needles.iter().position(|existing| existing == &needle) {
+                masks[pos] |= bit;
+            } else {
+                needles.push(needle);
+                masks.push(bit);
+            }
+        }
+    }
+    let ac = AhoCorasickBuilder::new()
+        .ascii_case_insensitive(true)
+        .build(&needles)
+        .expect("credential needle prefilter");
+    NeedlePrefilter { ac, masks }
+});
+
 fn marker(kind: &str) -> String {
     format!("[LORE-REDACTED:{kind}]")
 }
@@ -137,33 +168,39 @@ fn known_marker(text: &str) -> bool {
         .is_some_and(|kind| kind == "secret" || PATTERNS.iter().any(|p| p.kind == kind))
 }
 
+fn ends_with_ci(bytes: &[u8], suffix: &[u8]) -> bool {
+    bytes.len() >= suffix.len() && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
 fn secret_name(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    [
-        "apikey",
-        "api_key",
-        "api-key",
-        "accesskey",
-        "access_key",
-        "access-key",
-        "secretkey",
-        "secret_key",
-        "secret-key",
-        "privatekey",
-        "private_key",
-        "private-key",
-        "token",
-        "secret",
-        "password",
-        "passwd",
-        "passphrase",
-        "authorization",
-        "credential",
-        "credentials",
-        "cookie",
-    ]
-    .iter()
-    .any(|suffix| name.ends_with(suffix))
+    let bytes = name.as_bytes();
+    if bytes.len() < 5 {
+        return false;
+    }
+    let candidates: &[&[u8]] = match bytes[bytes.len() - 1].to_ascii_lowercase() {
+        b'y' => &[
+            b"apikey",
+            b"api_key",
+            b"api-key",
+            b"accesskey",
+            b"access_key",
+            b"access-key",
+            b"secretkey",
+            b"secret_key",
+            b"secret-key",
+            b"privatekey",
+            b"private_key",
+            b"private-key",
+        ],
+        b'n' => &[b"token", b"authorization"],
+        b't' => &[b"secret"],
+        b'd' => &[b"password", b"passwd"],
+        b'e' => &[b"passphrase", b"cookie"],
+        b'l' => &[b"credential"],
+        b's' => &[b"credentials"],
+        _ => return false,
+    };
+    candidates.iter().any(|suffix| ends_with_ci(bytes, suffix))
 }
 
 #[derive(Clone, Copy)]
@@ -174,18 +211,24 @@ struct Span {
 }
 
 fn patterns(text: &str) -> Vec<Span> {
+    let pre = &*PREFILTER;
+    let mut mask = 0u32;
+    for hit in pre.ac.find_overlapping_iter(text) {
+        mask |= pre.masks[hit.pattern().as_usize()];
+    }
+    if mask == 0 {
+        return Vec::new();
+    }
     let mut spans = Vec::new();
     let mut pem = Vec::new();
     let mut headers = HashSet::new();
     for (index, rule) in PATTERNS.iter().enumerate() {
-        let folded;
-        let haystack = if matches!(rule.kind, "authorization" | "bearer") {
-            folded = text.to_ascii_lowercase();
-            &folded
-        } else {
-            text
-        };
-        if !rule.needles.iter().any(|needle| haystack.contains(needle)) {
+        if mask & (1u32 << index) == 0 {
+            continue;
+        }
+        if !matches!(rule.kind, "authorization" | "bearer")
+            && !rule.needles.iter().any(|needle| text.contains(needle))
+        {
             continue;
         }
         let mut apply = |start: usize, end: usize| {
@@ -517,7 +560,7 @@ fn assignment_end(
 
 fn assignments(text: &str) -> Vec<(usize, usize, Span)> {
     let bytes = text.as_bytes();
-    let lines = text_lines(text);
+    let mut lines: Option<Vec<Line>> = None;
     let (mut i, mut line) = (0, 0);
     let mut found = Vec::new();
     while i < bytes.len() {
@@ -527,10 +570,18 @@ fn assignments(text: &str) -> Vec<(usize, usize, Span)> {
         }
         let key = i;
         i += bytes[i..].iter().take_while(|b| name_byte(**b)).count();
+        let len = i - key;
+        if len < 3 {
+            continue;
+        }
         let name = &text[key..i];
-        let odbc = name.eq_ignore_ascii_case("PWD")
-            && text[..key].trim_end_matches([' ', '\t']).ends_with(';');
-        if !secret_name(name) && !odbc {
+        let matched = if len == 3 {
+            name.eq_ignore_ascii_case("PWD")
+                && text[..key].trim_end_matches([' ', '\t']).ends_with(';')
+        } else {
+            secret_name(name)
+        };
+        if !matched {
             continue;
         }
         let flag = name.starts_with('-') && (key == 0 || SPACE.contains(&bytes[key - 1]));
@@ -551,10 +602,11 @@ fn assignments(text: &str) -> Vec<(usize, usize, Span)> {
         } else if !flag || j == before_space {
             continue;
         }
-        while line + 1 < lines.len() && lines[line + 1].start <= key {
+        let lines_ref = lines.get_or_insert_with(|| text_lines(text));
+        while line + 1 < lines_ref.len() && lines_ref[line + 1].start <= key {
             line += 1;
         }
-        let (start, end) = assignment_end(text, key, i, j, &lines, line);
+        let (start, end) = assignment_end(text, key, i, j, lines_ref, line);
         found.push((
             key,
             i,
@@ -613,6 +665,10 @@ impl CopySet {
         } else {
             self.collect_text(text);
         }
+    }
+
+    pub(crate) fn collect_json(&mut self, json: &str) {
+        JsonScan::collect(json, 0, false, self);
     }
 
     pub(crate) fn merge(&mut self, other: &Self) {
@@ -686,6 +742,10 @@ pub(crate) struct Matcher<'a> {
 
 impl Matcher<'_> {
     pub(crate) fn scrub(&self, text: &str) -> String {
+        self.scrub_cow(text).into_owned()
+    }
+
+    pub(crate) fn scrub_cow<'a>(&self, text: &'a str) -> Cow<'a, str> {
         if valid_json(text) {
             JsonScan::replace(text, 0, self)
         } else {
@@ -693,7 +753,11 @@ impl Matcher<'_> {
         }
     }
 
-    fn text(&self, text: &str, protect_copy: bool) -> String {
+    pub(crate) fn replace_json<'a>(&self, json: &'a str) -> Cow<'a, str> {
+        JsonScan::replace(json, 0, self)
+    }
+
+    fn text<'a>(&self, text: &'a str, protect_copy: bool) -> Cow<'a, str> {
         let mut spans = patterns(text);
         for (key, _, span) in assignments(text) {
             let value = &text[span.start..span.end];
@@ -724,8 +788,11 @@ impl Matcher<'_> {
             }
             Self::copy_spans(aho, text, left, text.len(), &mut spans);
         }
+        if spans.is_empty() {
+            return Cow::Borrowed(text);
+        }
         spans.sort_by_key(|span| (span.start, std::cmp::Reverse(span.end)));
-        let mut out = String::new();
+        let mut out = String::with_capacity(text.len());
         let mut last = 0;
         let mut remaining = spans.into_iter().peekable();
         while let Some(mut span) = remaining.next() {
@@ -737,7 +804,7 @@ impl Matcher<'_> {
             last = span.end;
         }
         out.push_str(&text[last..]);
-        out
+        Cow::Owned(out)
     }
 
     fn copy_spans(aho: &AhoCorasick, text: &str, left: usize, right: usize, spans: &mut Vec<Span>) {
@@ -758,16 +825,31 @@ impl Matcher<'_> {
     }
 
     pub(crate) fn value(&self, value: &Value) -> Value {
-        self.scrub_json(&value.to_string())
+        let encoded = value.to_string();
+        match self.replace_json(&encoded) {
+            Cow::Borrowed(_) => value.clone(),
+            Cow::Owned(clean) => serde_json::from_str(&clean).unwrap_or(Value::Null),
+        }
     }
 
     pub(crate) fn scrub_json(&self, json: &str) -> Value {
-        serde_json::from_str(&JsonScan::replace(json, 0, self)).unwrap_or(Value::Null)
+        serde_json::from_str(&self.replace_json(json)).unwrap_or(Value::Null)
+    }
+
+    pub(crate) fn scrub_json_value(&self, json: &str, original: Value) -> Value {
+        match self.replace_json(json) {
+            Cow::Borrowed(_) => original,
+            Cow::Owned(clean) => serde_json::from_str(&clean).unwrap_or(Value::Null),
+        }
     }
 }
 
 fn valid_json(text: &str) -> bool {
-    serde_json::from_str::<crate::storage::jsonl::Validated>(text).is_ok()
+    let trimmed = text.trim_start_matches([' ', '\t', '\r', '\n']);
+    matches!(
+        trimmed.as_bytes().first(),
+        Some(b'{' | b'[' | b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n')
+    ) && serde_json::from_str::<crate::storage::jsonl::Validated>(text).is_ok()
 }
 
 fn embedded(text: &str) -> bool {
@@ -818,7 +900,7 @@ impl<'a, 'b> JsonScan<'a, 'b> {
         scan.value(false, all_leaves, &mut false);
     }
 
-    fn replace(text: &'a str, depth: usize, matcher: &'b Matcher<'b>) -> String {
+    fn replace(text: &'a str, depth: usize, matcher: &'b Matcher<'b>) -> Cow<'a, str> {
         let mut scan = Self {
             text,
             pos: 0,
@@ -827,7 +909,10 @@ impl<'a, 'b> JsonScan<'a, 'b> {
             edits: Vec::new(),
         };
         scan.value(false, false, &mut false);
-        let mut out = String::new();
+        if scan.edits.is_empty() {
+            return Cow::Borrowed(text);
+        }
+        let mut out = String::with_capacity(text.len());
         let mut pos = 0;
         for (start, end, replacement) in scan.edits {
             out.push_str(&text[pos..start]);
@@ -835,19 +920,24 @@ impl<'a, 'b> JsonScan<'a, 'b> {
             pos = end;
         }
         out.push_str(&text[pos..]);
-        out
+        Cow::Owned(out)
     }
 
     fn whitespace(&mut self) {
         self.pos = skip(self.text.as_bytes(), self.pos, SPACE);
     }
 
-    fn string(&mut self) -> (usize, String) {
+    fn string(&mut self) -> (usize, Cow<'a, str>) {
         let start = self.pos;
-        self.pos = quoted_end(self.text.as_bytes(), start);
+        let bytes = self.text.as_bytes();
+        self.pos = quoted_end(bytes, start);
+        let inner = &self.text[start + 1..self.pos.saturating_sub(1)];
+        if !inner.as_bytes().contains(&b'\\') {
+            return (start, Cow::Borrowed(inner));
+        }
         (
             start,
-            serde_json::from_str(&self.text[start..self.pos]).unwrap_or_default(),
+            Cow::Owned(serde_json::from_str(&self.text[start..self.pos]).unwrap_or_default()),
         )
     }
 
@@ -880,23 +970,40 @@ impl<'a, 'b> JsonScan<'a, 'b> {
                     && text
                         .bytes()
                         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-                let clean = if nested && self.depth >= MAX_EMBEDDED_DEPTH {
-                    ENCODED_SECRET.to_owned()
+                let replacement: Option<String> = if nested && self.depth >= MAX_EMBEDDED_DEPTH {
+                    Some(ENCODED_SECRET.to_owned())
                 } else if aws {
-                    marker("aws-secret")
+                    Some(marker("aws-secret"))
                 } else if nested && (secret || matcher.copies.values.contains(text)) {
-                    ENCODED_SECRET.to_owned()
+                    Some(ENCODED_SECRET.to_owned())
                 } else if nested && !key {
-                    JsonScan::replace(text, self.depth + 1, matcher)
+                    match JsonScan::replace(text, self.depth + 1, matcher) {
+                        Cow::Borrowed(_) => None,
+                        Cow::Owned(clean) => Some(clean),
+                    }
                 } else {
-                    let clean = matcher.text(text, schema_key);
-                    if secret && !known_marker(&clean) && text != ENCODED_SECRET {
-                        SECRET.to_owned()
-                    } else {
-                        clean
+                    match matcher.text(text, schema_key) {
+                        Cow::Borrowed(orig) => {
+                            if secret && !known_marker(orig) && orig != ENCODED_SECRET {
+                                Some(SECRET.to_owned())
+                            } else {
+                                None
+                            }
+                        }
+                        Cow::Owned(clean) => {
+                            if secret && !known_marker(&clean) && text != ENCODED_SECRET {
+                                Some(SECRET.to_owned())
+                            } else if clean != text {
+                                Some(clean)
+                            } else {
+                                None
+                            }
+                        }
                     }
                 };
-                if clean != text {
+                if let Some(clean) = replacement
+                    && clean != text
+                {
                     self.edits.push((start, self.pos, clean));
                 }
             }
@@ -1239,5 +1346,12 @@ mod tests {
         );
         let raw = pem("PRIVATE KEY", "ABCDEFGHIJKLMNOPQRST", true) + "\nKeep this";
         assert_eq!(scrub(&raw), "[LORE-REDACTED:private-key]\nKeep this");
+        let overlap = format!(
+            "authorizatio{}npm_{}",
+            "", "abcdefghijklmnopqrstuvwxyz0123456789"
+        );
+        assert_eq!(scrub(&overlap), "authorizatio[LORE-REDACTED:npm]");
+        let nbsp = "\u{00a0}{\"password\":\"synthetic-secret-123\"}";
+        assert!(!scrub(nbsp).contains("synthetic-secret-123"));
     }
 }

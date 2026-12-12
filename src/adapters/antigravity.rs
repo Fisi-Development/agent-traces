@@ -134,48 +134,151 @@ fn is_t3_home(home: &Path) -> bool {
     home.components().any(|c| c.as_os_str() == ".t3")
 }
 
+fn load_meta_cache(ctx: &Context) -> Value {
+    std::fs::read(ctx.cache_dir.join("antigravity-meta-v1.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}))
+}
+
+fn save_meta_cache(ctx: &Context, cache: &Value) {
+    let destination =
+        match crate::core::ensure_output_path(ctx, &ctx.cache_dir.join("antigravity-meta-v1.json"))
+        {
+            Ok(path) => path,
+            Err(_) => return,
+        };
+    if let Ok(bytes) = serde_json::to_vec(cache) {
+        let _ = crate::core::atomic_write_private(&destination, &bytes, "antigravity-meta-v1");
+    }
+}
+
+fn meta_stamp(meta: &std::fs::Metadata) -> (u64, i64, u64, u64, i64) {
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos().min(i64::MAX as u128) as i64);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let ctime_ns = meta
+            .ctime()
+            .saturating_mul(1_000_000_000)
+            .saturating_add(meta.ctime_nsec());
+        (meta.len(), mtime_ns, meta.dev(), meta.ino(), ctime_ns)
+    }
+    #[cfg(not(unix))]
+    {
+        (meta.len(), mtime_ns, 0, 0, 0)
+    }
+}
+
+fn racy_cutoff_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos().min(i64::MAX as u128) as i64)
+        .saturating_sub(2_000_000_000)
+}
+
 fn build_row(
     ctx: &Context,
     home: &Path,
     conv_id: &str,
     path: &Path,
     summary: Option<&Value>,
+    cache: Option<&mut Value>,
+    dirty: &mut bool,
 ) -> Session {
-    let mt = mtime(path).map(iso);
-    let mut first_prompt = Value::Null;
-    let mut started: Option<String> = None;
-    let mut model = Value::Null;
-    let mut scanned = 0usize;
-
-    for (_, r) in records(ctx, path, 0, None) {
-        scanned += 1;
-        if started.is_none()
-            && let Some(ts) = parse_ts(&r["created_at"])
-        {
-            started = Some(iso(ts));
+    let meta = std::fs::metadata(path).ok();
+    let mt = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .map(DateTime::<Utc>::from)
+        .map(iso);
+    let stamp = meta.as_ref().map(meta_stamp);
+    let cutoff = racy_cutoff_ns();
+    let key = path.to_string_lossy().into_owned();
+    let cached_hit = cache.as_ref().and_then(|c| {
+        let (size, mtime_ns, dev, ino, ctime_ns) = stamp?;
+        if !cfg!(unix) || mtime_ns >= cutoff || ctime_ns >= cutoff {
+            return None;
         }
-        if first_prompt.is_null()
-            && s(&r, "type") == "USER_INPUT"
-            && s(&r, "source") == "USER_EXPLICIT"
-        {
-            let prompt = unwrap_user_text(s(&r, "content"));
-            if !prompt.is_empty() {
-                first_prompt = json!(crate::util::first_prompt(&prompt));
+        let entry = &c[&key];
+        (entry["size"].as_u64() == Some(size)
+            && entry["mtime_ns"].as_i64() == Some(mtime_ns)
+            && entry["dev"].as_u64() == Some(dev)
+            && entry["ino"].as_u64() == Some(ino)
+            && entry["ctime_ns"].as_i64() == Some(ctime_ns)
+            && entry["meta"].is_object())
+        .then(|| entry["meta"].clone())
+    });
+    let (first_prompt, started, model) = if let Some(m) = cached_hit {
+        (
+            m["first_prompt"].clone(),
+            opt_s(&m, "started"),
+            m["model"].clone(),
+        )
+    } else {
+        let mut first_prompt = Value::Null;
+        let mut started: Option<String> = None;
+        let mut model = Value::Null;
+        let mut scanned = 0usize;
+
+        for (_, r) in records(ctx, path, 0, None) {
+            scanned += 1;
+            if started.is_none()
+                && let Some(ts) = parse_ts(&r["created_at"])
+            {
+                started = Some(iso(ts));
+            }
+            if first_prompt.is_null()
+                && s(&r, "type") == "USER_INPUT"
+                && s(&r, "source") == "USER_EXPLICIT"
+            {
+                let prompt = unwrap_user_text(s(&r, "content"));
+                if !prompt.is_empty() {
+                    first_prompt = json!(crate::util::first_prompt(&prompt));
+                }
+            }
+            if model.is_null()
+                && s(&r, "type") == "PLANNER_RESPONSE"
+                && let Some(m) = opt_s(&r, "model")
+            {
+                model = json!(m);
+            }
+            if started.is_some() && !first_prompt.is_null() && !model.is_null() {
+                break;
+            }
+            if scanned >= 40 {
+                break;
             }
         }
-        if model.is_null()
-            && s(&r, "type") == "PLANNER_RESPONSE"
-            && let Some(m) = opt_s(&r, "model")
+        if let Some(c) = cache
+            && let Some((size, mtime_ns, dev, ino, ctime_ns)) = stamp
+            && !ctx
+                .diagnostics
+                .borrow()
+                .iter()
+                .any(|d| d.store_id.as_deref() == Some(key.as_str()))
         {
-            model = json!(m);
+            c[&key] = json!({
+                "size": size,
+                "mtime_ns": mtime_ns,
+                "dev": dev,
+                "ino": ino,
+                "ctime_ns": ctime_ns,
+                "meta": {
+                    "first_prompt": first_prompt,
+                    "started": started,
+                    "model": model,
+                }
+            });
+            *dirty = true;
         }
-        if started.is_some() && !first_prompt.is_null() && !model.is_null() {
-            break;
-        }
-        if scanned >= 40 {
-            break;
-        }
-    }
+        (first_prompt, started, model)
+    };
 
     let summary_title = summary.and_then(|v| {
         let t = s(v, "title").trim();
@@ -296,14 +399,15 @@ pub(crate) fn full_transcript(compact: &Path) -> Option<PathBuf> {
     full.is_file().then_some(full)
 }
 
-pub(crate) fn expand_step(
-    ctx: &Context,
-    full: Option<&Path>,
-    cache: &mut Option<HashMap<i64, Value>>,
-    mut compact: Value,
-) -> Value {
-    let (Some(full), Some(idx), Some(fields)) = (
-        full,
+pub(crate) fn needs_expansion(compact: &Value) -> bool {
+    compact["step_index"].as_i64().is_some()
+        && compact["truncated_fields"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|f| f == "content" || f == "tool_calls"))
+}
+
+pub(crate) fn expand_step_from_map(steps: &HashMap<i64, Value>, mut compact: Value) -> Value {
+    let (Some(idx), Some(fields)) = (
         compact["step_index"].as_i64(),
         compact["truncated_fields"]
             .as_array()
@@ -311,11 +415,6 @@ pub(crate) fn expand_step(
     ) else {
         return compact;
     };
-    let steps = cache.get_or_insert_with(|| {
-        records(ctx, full, 0, None)
-            .filter_map(|(_, r)| r["step_index"].as_i64().map(|idx| (idx, r)))
-            .collect()
-    });
     if let Some(expanded) = steps.get(&idx)
         && ["type", "source", "created_at"]
             .iter()
@@ -341,6 +440,26 @@ pub(crate) fn expand_step(
     compact
 }
 
+pub(crate) fn expand_step(
+    ctx: &Context,
+    full: Option<&Path>,
+    cache: &mut Option<HashMap<i64, Value>>,
+    compact: Value,
+) -> Value {
+    let Some(full) = full else {
+        return compact;
+    };
+    if !needs_expansion(&compact) {
+        return compact;
+    }
+    let steps = cache.get_or_insert_with(|| {
+        records(ctx, full, 0, None)
+            .filter_map(|(_, r)| r["step_index"].as_i64().map(|idx| (idx, r)))
+            .collect()
+    });
+    expand_step_from_map(steps, compact)
+}
+
 impl StoreAdapter for Antigravity {
     fn name(&self) -> &'static str {
         "antigravity"
@@ -359,6 +478,8 @@ impl StoreAdapter for Antigravity {
         since: Option<DateTime<Utc>>,
         subagents: bool,
     ) -> Result<Vec<Session>> {
+        let mut cache = load_meta_cache(ctx);
+        let mut dirty = false;
         let mut rows = Vec::new();
         for home in self.homes(ctx) {
             let summaries = summary_map(ctx, &home);
@@ -383,7 +504,15 @@ impl StoreAdapter for Antigravity {
                         continue;
                     }
                 }
-                let row = build_row(ctx, &home, conv_id, &path, summary);
+                let row = build_row(
+                    ctx,
+                    &home,
+                    conv_id,
+                    &path,
+                    summary,
+                    Some(&mut cache),
+                    &mut dirty,
+                );
                 if !subagents && s(&row, "kind") == "subagent" {
                     continue;
                 }
@@ -391,11 +520,15 @@ impl StoreAdapter for Antigravity {
             }
             ctx.cover("antigravity", Some(&home), "sessions", "read", None);
         }
+        if dirty {
+            save_meta_cache(ctx, &cache);
+        }
         Ok(rows)
     }
 
     fn resolve(&self, ctx: &Context, ident: &str) -> Result<Vec<Session>> {
         let mut rows = Vec::new();
+        let mut dirty = false;
         for home in self.homes(ctx) {
             let summaries = summary_map(ctx, &home);
             let brain = home.join("brain");
@@ -419,6 +552,8 @@ impl StoreAdapter for Antigravity {
                     conv_id,
                     &path,
                     summaries.get(conv_id),
+                    None,
+                    &mut dirty,
                 ));
             }
         }

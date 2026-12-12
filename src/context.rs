@@ -22,6 +22,7 @@ pub struct Context {
     pub self_ids: HashSet<String>,
     pub diagnostics: RefCell<Vec<Diagnostic>>,
     malformed_records: RefCell<HashSet<(PathBuf, u64)>>,
+    malformed_order: RefCell<Vec<(PathBuf, u64)>>,
     pub coverage: RefCell<Vec<Coverage>>,
     pub skipped: Cell<usize>,
     pub(crate) normalized_sync: Cell<bool>,
@@ -78,6 +79,7 @@ impl Context {
             .collect(),
             diagnostics: RefCell::new(vec![]),
             malformed_records: RefCell::new(HashSet::new()),
+            malformed_order: RefCell::new(vec![]),
             coverage: RefCell::new(vec![]),
             skipped: Cell::new(0),
             normalized_sync: Cell::new(false),
@@ -173,8 +175,29 @@ impl Context {
             .canonicalize()
             .or_else(|_| std::path::absolute(&real))
             .unwrap_or(real);
-        if self.malformed_records.borrow_mut().insert((real, offset)) {
+        if self
+            .malformed_records
+            .borrow_mut()
+            .insert((real.clone(), offset))
+        {
+            self.malformed_order.borrow_mut().push((real, offset));
             self.diagnostic("malformed_record", harness, Some(path), message);
+        }
+    }
+    pub(crate) fn diagnostic_checkpoint(&self) -> (usize, usize) {
+        (
+            self.diagnostics.borrow().len(),
+            self.malformed_order.borrow().len(),
+        )
+    }
+    pub(crate) fn restore_diagnostics(&self, checkpoint: (usize, usize)) {
+        self.diagnostics.borrow_mut().truncate(checkpoint.0);
+        let mut order = self.malformed_order.borrow_mut();
+        let mut seen = self.malformed_records.borrow_mut();
+        while order.len() > checkpoint.1 {
+            if let Some(key) = order.pop() {
+                seen.remove(&key);
+            }
         }
     }
     pub fn diagnostic(

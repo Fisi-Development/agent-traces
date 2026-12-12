@@ -63,8 +63,11 @@ pub fn classify_claude_text(text: &str, rec: &Value) -> (String, String) {
         return ("system".into(), format!("[compaction summary] {t}"));
     }
     let extract = |tag: &str| {
-        let re = regex::Regex::new(&format!("(?s)<{tag}>(.*?)</{tag}>")).unwrap();
-        re.captures(t).map(|c| c[1].trim().to_owned())
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        let start = t.find(&open)? + open.len();
+        let end = start + t[start..].find(&close)?;
+        Some(t[start..end].trim().to_owned())
     };
     if t.chars()
         .take(200)

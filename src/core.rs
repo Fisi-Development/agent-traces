@@ -622,6 +622,23 @@ pub fn ensure_output_path(ctx: &Context, path: &std::path::Path) -> Result<std::
 /// and remove the temp on failure. traces_db::open_writer keeps its own
 /// create-new-only store creation: a store must never replace an existing one.
 pub fn atomic_write(destination: &std::path::Path, bytes: &[u8], name_prefix: &str) -> Result<()> {
+    atomic_write_mode(destination, bytes, name_prefix, false)
+}
+
+pub fn atomic_write_private(
+    destination: &std::path::Path,
+    bytes: &[u8],
+    name_prefix: &str,
+) -> Result<()> {
+    atomic_write_mode(destination, bytes, name_prefix, true)
+}
+
+fn atomic_write_mode(
+    destination: &std::path::Path,
+    bytes: &[u8],
+    name_prefix: &str,
+    private: bool,
+) -> Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -635,11 +652,16 @@ pub fn atomic_write(destination: &std::path::Path, bytes: &[u8], name_prefix: &s
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        match opts.open(&candidate) {
             Ok(file) => break (candidate, file),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err.into()),

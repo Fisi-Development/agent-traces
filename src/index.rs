@@ -226,6 +226,21 @@ fn tail_matches(real: &Path, offset: u64, want: &str) -> bool {
     matches!(read(), Ok(buf) if buf.len() as u64 == offset.min(TAIL_BYTES) && sha256_hex(&buf) == want)
 }
 
+struct PreparedRefresh {
+    harness: String,
+    key: String,
+    size: i64,
+    mtime_ns: i64,
+    offset: i64,
+    mode: String,
+    tail_hash: String,
+    n_events: i64,
+    issues: Vec<(u64, String)>,
+    rows: Vec<Row>,
+    replace: bool,
+    before_check: Option<(i64, i64, i64, String)>,
+}
+
 struct Stored {
     size: i64,
     mtime_ns: i64,
@@ -249,7 +264,12 @@ impl Index {
     fn init(conn: Connection) -> Result<Self> {
         conn.busy_timeout(Duration::from_secs(5))?;
         let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
-        conn.execute_batch("PRAGMA synchronous=NORMAL;")?;
+        conn.execute_batch(
+            "PRAGMA synchronous=NORMAL;
+             PRAGMA cache_size=-65536;
+             PRAGMA temp_store=MEMORY;
+             PRAGMA wal_autocheckpoint=8192;",
+        )?;
         // An incompatible or half-rebuilt v4 file is rebuilt from scratch. The
         // check and rebuild run in one transaction (SQLite DDL is transactional), so a stop
         // midway rolls back and the next open sees the same mismatch again.
@@ -322,23 +342,60 @@ impl Index {
         .map(Option::flatten)
     }
 
-    /// Bring one transcript up to date. `allow_work` false only reports whether
-    /// the file is already current.
-    pub fn refresh(
-        &mut self,
+    fn load_all_stored(&self) -> rusqlite::Result<HashMap<String, Option<Stored>>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT path, size, mtime_ns, offset, mode, tail_hash, n_events, issues FROM files",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let path: String = r.get(0)?;
+            let stored = r
+                .get::<_, String>(7)
+                .ok()
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .map(|issues| Stored {
+                    size: r.get(1).unwrap_or(0),
+                    mtime_ns: r.get(2).unwrap_or(0),
+                    offset: r.get(3).unwrap_or(0),
+                    mode: r.get(4).unwrap_or_default(),
+                    tail_hash: r.get(5).unwrap_or_default(),
+                    n_events: r.get(6).unwrap_or(0),
+                    issues,
+                });
+            Ok((path, stored))
+        })?;
+        rows.collect()
+    }
+
+    fn report_stored_issues(ctx: &Context, key: &str, stored: Option<&Stored>) {
+        if let Some(stored) = stored {
+            if stored.issues.is_empty() {
+                return;
+            }
+            let mut path = ctx.expand(key);
+            if stored.mode == ANTIGRAVITY_FULL_MODE {
+                path.set_file_name("transcript_full.jsonl");
+            }
+            for (offset, message) in &stored.issues {
+                ctx.malformed_record(None, &path, *offset, message.clone());
+            }
+        }
+    }
+
+    fn prepare_refresh(
         harness: &str,
         key: &str,
         path: &Path,
+        before: Option<&Stored>,
         allow_work: bool,
-    ) -> Result<Status> {
+    ) -> std::result::Result<PreparedRefresh, Status> {
         let full = (harness == "antigravity")
             .then(|| antigravity::full_transcript(path))
             .flatten();
         let real = jsonl::locate(full.as_deref().unwrap_or(path));
         let meta = match std::fs::metadata(&real) {
             Ok(meta) => meta,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Status::Gone),
-            Err(_) => return Ok(Status::Skipped),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Status::Gone),
+            Err(_) => return Err(Status::Skipped),
         };
         let size = meta.len() as i64;
         let mtime_ns = meta
@@ -346,8 +403,6 @@ impl Index {
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_nanos() as i64);
-        // A compressed rollout cannot be read from an offset. Different Antigravity
-        // modes keep a cached compact transcript from standing in for a full one.
         let compressed = jsonl::is_compressed(&real);
         let mode = if harness == "claude" {
             format!(
@@ -360,25 +415,13 @@ impl Index {
         } else {
             mode_for(harness, full.is_some()).to_owned()
         };
-        let before = Self::stored(&self.conn, key)?;
-        if before
-            .as_ref()
-            .is_some_and(|b| b.mode == mode && b.size == size && b.mtime_ns == mtime_ns)
-        {
-            return Ok(Status::Current);
+        if before.is_some_and(|b| b.mode == mode && b.size == size && b.mtime_ns == mtime_ns) {
+            return Err(Status::Current);
         }
         if !allow_work {
-            return Ok(Status::Skipped);
+            return Err(Status::Skipped);
         }
-        // A changed (size, mtime) is an append only when the file grew past its
-        // stored size and the bytes ending at the stored offset are the ones
-        // indexed. Comparing with the stored size, not the offset, matters when a
-        // partial final line leaves the offset short of the size: a same-size
-        // rewrite would otherwise pass. Anything else (same size with a new
-        // mtime, shrunk, rewritten) reindexes from 0.
-        // Limit: an edit before the last 4 KB together with growth is not
-        // detected, since transcripts are append-only.
-        let (start, replace) = match &before {
+        let (start, replace) = match before {
             None => (0, true),
             Some(b)
                 if b.mode == mode
@@ -395,13 +438,11 @@ impl Index {
         let (rows, offset, tail_hash, mut issues) =
             match read_events(harness, &real, compressed, start) {
                 Ok(read) => read,
-                // The raw scan reports an unreadable transcript as it always has.
-                Err(_) => return Ok(Status::Skipped),
+                Err(_) => return Err(Status::Skipped),
             };
-        if let Some(b) = &before
+        if let Some(b) = before
             && !replace
         {
-            // Retry the partial record at `start`, replacing its old diagnostic.
             issues.splice(
                 0..0,
                 b.issues
@@ -410,83 +451,121 @@ impl Index {
                     .cloned(),
             );
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // Another process may have refreshed the file while this one parsed it.
-        let now = Self::stored(&tx, key)?;
-        let same = match (&before, &now) {
+        let n_events = rows.len() as i64
+            + match (before, replace) {
+                (Some(b), false) => b.n_events,
+                _ => 0,
+            };
+        let before_check = before.map(|b| (b.size, b.mtime_ns, b.offset, b.mode.clone()));
+        Ok(PreparedRefresh {
+            harness: harness.to_owned(),
+            key: key.to_owned(),
+            size,
+            mtime_ns,
+            offset: offset as i64,
+            mode,
+            tail_hash,
+            n_events,
+            issues,
+            rows,
+            replace,
+            before_check,
+        })
+    }
+
+    fn apply_prepared(tx: &Connection, prep: PreparedRefresh) -> Result<(Status, Option<Stored>)> {
+        let now = Self::stored(tx, &prep.key)?;
+        let same = match (&prep.before_check, &now) {
             (None, None) => true,
             (Some(a), Some(b)) => {
-                (a.size, a.mtime_ns, a.offset, &a.mode) == (b.size, b.mtime_ns, b.offset, &b.mode)
+                (a.0, a.1, a.2, a.3.as_str()) == (b.size, b.mtime_ns, b.offset, b.mode.as_str())
             }
             _ => false,
         };
         if !same {
-            return Ok(Status::Skipped);
+            return Ok((Status::Skipped, now));
         }
-        // An append adds to the stored count; a first or full index replaces it.
-        let n_events = rows.len() as i64
-            + match (&before, replace) {
-                (Some(b), false) => b.n_events,
-                _ => 0,
-            };
-        if replace {
-            tx.execute(
+        if prep.replace {
+            tx.prepare_cached(
                 "DELETE FROM events WHERE rowid IN (SELECT id FROM docs WHERE path = ?1)",
-                [key],
-            )?;
-            tx.execute("DELETE FROM docs WHERE path = ?1", [key])?;
+            )?
+            .execute([&prep.key])?;
+            tx.prepare_cached("DELETE FROM docs WHERE path = ?1")?
+                .execute([&prep.key])?;
         }
         {
-            let first: i64 = tx.query_row(
-                "SELECT COALESCE(MAX(ord) + 1, 0) FROM docs WHERE path = ?1",
-                [key],
-                |r| r.get(0),
-            )?;
+            let first: i64 = tx
+                .prepare_cached("SELECT COALESCE(MAX(ord) + 1, 0) FROM docs WHERE path = ?1")?
+                .query_row([&prep.key], |r| r.get(0))?;
             let mut insert =
                 tx.prepare_cached("INSERT INTO events(body, path, role) VALUES (?1, ?2, ?3)")?;
             let mut insert_doc = tx.prepare_cached(
                 "INSERT INTO docs(id, path, ord, event, rec, uuid) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
-            for (ord, (role, body, event, rec, uuid)) in (first..).zip(&rows) {
-                insert.execute(params![body, key, role])?;
-                insert_doc.execute(params![tx.last_insert_rowid(), key, ord, event, rec, uuid])?;
+            for (ord, (role, body, event, rec, uuid)) in (first..).zip(&prep.rows) {
+                insert.execute(params![body, &prep.key, role])?;
+                insert_doc.execute(params![
+                    tx.last_insert_rowid(),
+                    &prep.key,
+                    ord,
+                    event,
+                    rec,
+                    uuid
+                ])?;
             }
         }
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO files(path, harness, size, mtime_ns, offset, mode, tail_hash, n_events, issues)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(path) DO UPDATE SET harness = excluded.harness, size = excluded.size,
                  mtime_ns = excluded.mtime_ns, offset = excluded.offset, mode = excluded.mode,
                  tail_hash = excluded.tail_hash, n_events = excluded.n_events, issues = excluded.issues",
-            params![
-                key,
-                harness,
-                size,
-                mtime_ns,
-                offset as i64,
-                mode,
-                tail_hash,
-                n_events,
-                serde_json::to_string(&issues)?
-            ],
-        )?;
-        tx.commit()?;
-        Ok(Status::Refreshed)
+        )?
+        .execute(params![
+            &prep.key,
+            &prep.harness,
+            prep.size,
+            prep.mtime_ns,
+            prep.offset,
+            &prep.mode,
+            &prep.tail_hash,
+            prep.n_events,
+            serde_json::to_string(&prep.issues)?
+        ])?;
+        let stored = Stored {
+            size: prep.size,
+            mtime_ns: prep.mtime_ns,
+            offset: prep.offset,
+            mode: prep.mode,
+            tail_hash: prep.tail_hash,
+            n_events: prep.n_events,
+            issues: prep.issues,
+        };
+        Ok((Status::Refreshed, Some(stored)))
     }
 
-    fn report_issues(&self, ctx: &Context, key: &str) -> Result<()> {
-        if let Some(stored) = Self::stored(&self.conn, key)? {
-            let mut path = ctx.expand(key);
-            if stored.mode == ANTIGRAVITY_FULL_MODE {
-                path.set_file_name("transcript_full.jsonl");
-            }
-            for (offset, message) in stored.issues {
-                ctx.malformed_record(None, &path, offset, message);
-            }
+    /// Bring one transcript up to date. `allow_work` false only reports whether
+    /// the file is already current.
+    pub fn refresh(
+        &mut self,
+        harness: &str,
+        key: &str,
+        path: &Path,
+        allow_work: bool,
+    ) -> Result<Status> {
+        let before = Self::stored(&self.conn, key)?;
+        let prep = match Self::prepare_refresh(harness, key, path, before.as_ref(), allow_work) {
+            Ok(prep) => prep,
+            Err(status) => return Ok(status),
+        };
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (status, _) = Self::apply_prepared(&tx, prep)?;
+        if status == Status::Refreshed {
+            tx.commit()?;
         }
-        Ok(())
+        Ok(status)
     }
 
     /// Drop the rows of every stored transcript of `harnesses` whose file no
@@ -660,6 +739,17 @@ pub struct Run {
     served: HashSet<String>,
 }
 
+const BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+fn prepared_bytes(prep: &PreparedRefresh) -> usize {
+    prep.rows
+        .iter()
+        .map(|(role, body, json, _, uuid)| role.len() + body.len() + json.len() + uuid.len() + 128)
+        .sum::<usize>()
+        + prep.key.len()
+        + 256
+}
+
 impl Run {
     pub fn new(queries: &[Vec<String>], scope: &[&str]) -> Self {
         let usable = scope_is_indexed(scope)
@@ -723,29 +813,105 @@ impl Run {
     ) -> Result<()> {
         let limit = budget();
         index.sweep(ctx)?;
+        let mut stored_map = index.load_all_stored()?;
         let mut current = Vec::new();
         let mut gone = Vec::new();
         let mut seen = HashSet::new();
+        let mut pending: Vec<PreparedRefresh> = Vec::new();
+        let mut pending_rows = 0usize;
+        let mut pending_bytes = 0usize;
+        let flush = |index: &mut Index,
+                     pending: &mut Vec<PreparedRefresh>,
+                     pending_rows: &mut usize,
+                     pending_bytes: &mut usize,
+                     stored_map: &mut HashMap<String, Option<Stored>>,
+                     refreshed: &mut usize,
+                     raw: &mut usize,
+                     current: &mut Vec<String>|
+         -> Result<()> {
+            if pending.is_empty() {
+                return Ok(());
+            }
+            let tx = index
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for prep in pending.drain(..) {
+                let key = prep.key.clone();
+                let (status, updated) = Index::apply_prepared(&tx, prep)?;
+                match status {
+                    Status::Refreshed => {
+                        *refreshed += 1;
+                        stored_map.insert(key.clone(), updated);
+                        current.push(key);
+                    }
+                    _ => *raw += 1,
+                }
+            }
+            tx.commit()?;
+            *pending_rows = 0;
+            *pending_bytes = 0;
+            Ok(())
+        };
         for (harness, paths) in harness_paths {
             for key in paths {
                 if !seen.insert(key.clone()) {
                     continue;
                 }
                 let allow = self.started.elapsed() < limit;
-                match index.refresh(harness, key, &ctx.expand(key), allow)? {
-                    Status::Current => {
+                let before = stored_map.get(key.as_str()).and_then(Option::as_ref);
+                match Index::prepare_refresh(harness, key, &ctx.expand(key), before, allow) {
+                    Ok(prep) => {
+                        let bytes = prepared_bytes(&prep);
+                        if !pending.is_empty() && pending_bytes + bytes >= BATCH_BYTES {
+                            flush(
+                                index,
+                                &mut pending,
+                                &mut pending_rows,
+                                &mut pending_bytes,
+                                &mut stored_map,
+                                &mut self.refreshed,
+                                &mut self.raw,
+                                &mut current,
+                            )?;
+                        }
+                        pending_rows += prep.rows.len();
+                        pending_bytes += bytes;
+                        pending.push(prep);
+                        if pending.len() >= 256
+                            || pending_rows >= 25_000
+                            || pending_bytes >= BATCH_BYTES
+                        {
+                            flush(
+                                index,
+                                &mut pending,
+                                &mut pending_rows,
+                                &mut pending_bytes,
+                                &mut stored_map,
+                                &mut self.refreshed,
+                                &mut self.raw,
+                                &mut current,
+                            )?;
+                        }
+                    }
+                    Err(Status::Current) => {
                         self.indexed += 1;
                         current.push(key.clone());
                     }
-                    Status::Refreshed => {
-                        self.refreshed += 1;
-                        current.push(key.clone());
-                    }
-                    Status::Gone => gone.push(key.clone()),
-                    Status::Skipped => self.raw += 1,
+                    Err(Status::Gone) => gone.push(key.clone()),
+                    Err(Status::Skipped) | Err(Status::Refreshed) => self.raw += 1,
                 }
             }
         }
+        flush(
+            index,
+            &mut pending,
+            &mut pending_rows,
+            &mut pending_bytes,
+            &mut stored_map,
+            &mut self.refreshed,
+            &mut self.raw,
+            &mut current,
+        )?;
         index.forget(&gone)?;
         let roles: Vec<&str> = self.scope.iter().map(String::as_str).collect();
         let mut sets: HashMap<String, HashSet<String>> = HashMap::new();
@@ -757,7 +923,8 @@ impl Run {
         }
         self.served = current.iter().cloned().collect();
         for key in current {
-            index.report_issues(ctx, &key)?;
+            let stored = stored_map.get(key.as_str()).and_then(Option::as_ref);
+            Index::report_stored_issues(ctx, &key, stored);
             let keep = queries
                 .iter()
                 .map(|terms| {
@@ -836,9 +1003,45 @@ pub fn build(ctx: &Context, rows: &[Session]) -> Result<Stats> {
     let started = Instant::now();
     let mut index = Index::open(ctx)?;
     let swept = index.sweep(ctx)?;
+    let mut stored_map = index.load_all_stored()?;
     let (mut current, mut refreshed, mut failed) = (0, 0, 0);
     let mut gone = Vec::new();
     let mut seen = HashSet::new();
+    let mut pending: Vec<PreparedRefresh> = Vec::new();
+    let mut pending_rows = 0usize;
+    let mut pending_bytes = 0usize;
+    let flush = |ctx: &Context,
+                 index: &mut Index,
+                 pending: &mut Vec<PreparedRefresh>,
+                 pending_rows: &mut usize,
+                 pending_bytes: &mut usize,
+                 stored_map: &mut HashMap<String, Option<Stored>>,
+                 refreshed: &mut usize,
+                 failed: &mut usize|
+     -> Result<()> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let tx = index
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for prep in pending.drain(..) {
+            let key = prep.key.clone();
+            let (status, updated) = Index::apply_prepared(&tx, prep)?;
+            match status {
+                Status::Refreshed => {
+                    *refreshed += 1;
+                    Index::report_stored_issues(ctx, &key, updated.as_ref());
+                    stored_map.insert(key, updated);
+                }
+                _ => *failed += 1,
+            }
+        }
+        tx.commit()?;
+        *pending_rows = 0;
+        *pending_bytes = 0;
+        Ok(())
+    };
     for row in rows {
         let harness = s(row, "harness");
         if !indexes(harness) {
@@ -848,19 +1051,56 @@ pub fn build(ctx: &Context, rows: &[Session]) -> Result<Stats> {
         if key.is_empty() || !seen.insert(key.to_owned()) {
             continue;
         }
-        match index.refresh(harness, key, &ctx.expand(key), true)? {
-            Status::Current => {
+        let before = stored_map.get(key).and_then(Option::as_ref);
+        match Index::prepare_refresh(harness, key, &ctx.expand(key), before, true) {
+            Ok(prep) => {
+                let bytes = prepared_bytes(&prep);
+                if !pending.is_empty() && pending_bytes + bytes >= BATCH_BYTES {
+                    flush(
+                        ctx,
+                        &mut index,
+                        &mut pending,
+                        &mut pending_rows,
+                        &mut pending_bytes,
+                        &mut stored_map,
+                        &mut refreshed,
+                        &mut failed,
+                    )?;
+                }
+                pending_rows += prep.rows.len();
+                pending_bytes += bytes;
+                pending.push(prep);
+                if pending.len() >= 256 || pending_rows >= 25_000 || pending_bytes >= BATCH_BYTES {
+                    flush(
+                        ctx,
+                        &mut index,
+                        &mut pending,
+                        &mut pending_rows,
+                        &mut pending_bytes,
+                        &mut stored_map,
+                        &mut refreshed,
+                        &mut failed,
+                    )?;
+                }
+            }
+            Err(Status::Current) => {
                 current += 1;
-                index.report_issues(ctx, key)?;
+                Index::report_stored_issues(ctx, key, before);
             }
-            Status::Refreshed => {
-                refreshed += 1;
-                index.report_issues(ctx, key)?;
-            }
-            Status::Gone => gone.push(key.to_owned()),
-            Status::Skipped => failed += 1,
+            Err(Status::Gone) => gone.push(key.to_owned()),
+            Err(Status::Skipped) | Err(Status::Refreshed) => failed += 1,
         }
     }
+    flush(
+        ctx,
+        &mut index,
+        &mut pending,
+        &mut pending_rows,
+        &mut pending_bytes,
+        &mut stored_map,
+        &mut refreshed,
+        &mut failed,
+    )?;
     index.forget(&gone)?;
     let _ = index
         .conn
