@@ -316,11 +316,15 @@ pub(crate) fn scope_views(con: &Connection, scope: &str) -> Result<()> {
 }
 
 pub(crate) fn readonly(path: &Path) -> Result<Connection> {
+    readonly_with_timeout(path, Duration::ZERO)
+}
+
+pub(crate) fn readonly_with_timeout(path: &Path, timeout: Duration) -> Result<Connection> {
     let con = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    con.busy_timeout(Duration::ZERO)?;
+    con.busy_timeout(timeout)?;
     con.pragma_update(None, "query_only", true)?;
     con.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
     con.pragma_update(None, "trusted_schema", false)?;

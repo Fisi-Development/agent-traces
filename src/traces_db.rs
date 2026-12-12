@@ -35,6 +35,7 @@ const RACY_WINDOW_NS: u128 = 2_000_000_000;
 const STAT_SKIP_INELIGIBLE: i64 = -1;
 const STAT_SKIP_UNVERIFIED: i64 = 0;
 const STAT_SKIP_ELIGIBLE: i64 = 1;
+const SYNC_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn path(ctx: &Context, override_path: Option<&Path>) -> PathBuf {
     override_path.map_or_else(
@@ -89,7 +90,7 @@ fn open_writer(path: &Path) -> Result<Connection> {
         return Err(error.into());
     }
     let mut con = Connection::open(path)?;
-    con.busy_timeout(Duration::from_secs(5))?;
+    con.busy_timeout(SYNC_BUSY_TIMEOUT)?;
     let tables: i64 = con.query_row(
         "SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'",
         [],
@@ -3748,7 +3749,7 @@ pub fn sync(ctx: &Context, db: Option<&Path>, config: Option<&Path>, full: bool)
             "choose a normalized database path"
         );
         if canonical.metadata()?.len() != 0 {
-            crate::sql_query::readonly(&canonical)?;
+            crate::sql_query::readonly_with_timeout(&canonical, SYNC_BUSY_TIMEOUT)?;
         }
     }
     let mut con = open_writer(&db)?;
