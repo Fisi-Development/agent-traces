@@ -2223,3 +2223,287 @@ fn claude_workflow_ignores_non_regular_files_including_fifo() {
     assert_eq!(fixture.sync()["changed"], 0);
     fts_integrity(&con);
 }
+
+#[cfg(unix)]
+#[test]
+fn redacted_claude_minimal_scope_check_tracks_scope_repo_subagents_edits_and_malformed() {
+    let fixture = Fixture::new();
+    let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let backdate = |p: &Path, offset_secs: u64| {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(old_time + std::time::Duration::from_secs(offset_secs))
+            .unwrap();
+    };
+
+    let secret_cwd_seg = ["ghp_", &"a".repeat(36)].concat();
+    let secret_branch_seg = ["ghp_", &"b".repeat(36)].concat();
+    let repo_dir = fixture.path(&format!("work/{secret_cwd_seg}/repo-redacted"));
+    fs::create_dir_all(&repo_dir).unwrap();
+    let filler = "m".repeat(4096);
+
+    let main_cwd = fixture.path(".claude/projects/sample/redacted-main-cwd.jsonl");
+    let mut main_cwd_rows = vec![
+        json!({"type": "file-history-snapshot", "timestamp": "2026-12-06T21:00:00Z"}),
+        json!({
+            "type": "user",
+            "uuid": "rmc-0",
+            "timestamp": "2026-12-06T21:00:01Z",
+            "cwd": "",
+            "message": {"content": "falsy cwd first"}
+        }),
+        json!({
+            "type": "user",
+            "uuid": "rmc-1",
+            "timestamp": "2026-12-06T21:00:02Z",
+            "cwd": repo_dir.to_string_lossy(),
+            "gitBranch": "main",
+            "message": {"content": "redactedmaincwdneedle"}
+        }),
+    ];
+    for i in 0..140 {
+        main_cwd_rows.push(json!({
+            "type": "assistant",
+            "uuid": format!("rmc-pad-{i}"),
+            "timestamp": "2026-12-06T21:00:03Z",
+            "message": {"content": [{"type": "text", "text": filler}]}
+        }));
+    }
+    lines(&main_cwd, &main_cwd_rows, false);
+
+    let main_branch = fixture.path(".claude/projects/sample/redacted-main-branch.jsonl");
+    let mut main_branch_rows = vec![json!({
+        "type": "user",
+        "uuid": "rmb-1",
+        "timestamp": "2026-12-06T21:01:00Z",
+        "cwd": "/work/plain-dir",
+        "gitBranch": format!("feat/{secret_branch_seg}"),
+        "message": {"content": "redactedmainbranchneedle"}
+    })];
+    for i in 0..140 {
+        main_branch_rows.push(json!({
+            "type": "assistant",
+            "uuid": format!("rmb-pad-{i}"),
+            "timestamp": "2026-12-06T21:01:01Z",
+            "message": {"content": [{"type": "text", "text": filler}]}
+        }));
+    }
+    lines(&main_branch, &main_branch_rows, false);
+
+    let sub_cwd =
+        fixture.path(".claude/projects/sample/redacted-main-cwd/subagents/agent-redactedsub.jsonl");
+    lines(
+        &sub_cwd,
+        &[
+            json!({
+                "type": "user",
+                "uuid": "rsub-1",
+                "timestamp": "2026-12-06T21:02:00Z",
+                "cwd": repo_dir.to_string_lossy(),
+                "gitBranch": "main",
+                "message": {"content": "redactedsubneedle"}
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "rsub-2",
+                "timestamp": "2026-12-06T21:02:01Z",
+                "message": {"content": [{"type": "text", "text": filler}]}
+            }),
+        ],
+        false,
+    );
+
+    let wf_branch = fixture.path(
+        ".claude/projects/sample/redacted-main-cwd/subagents/workflows/wf1/agent-redactedwf.jsonl",
+    );
+    lines(
+        &wf_branch,
+        &[json!({
+            "type": "user",
+            "uuid": "rwf-1",
+            "timestamp": "2026-12-06T21:03:00Z",
+            "cwd": "/work/plain-dir",
+            "gitBranch": format!("wf/{secret_branch_seg}"),
+            "message": {"content": "redactedwfneedle"}
+        })],
+        false,
+    );
+
+    let bad_redacted = fixture.path(".claude/projects/sample/redacted-malformed.jsonl");
+    lines(
+        &bad_redacted,
+        &[json!({
+            "type": "user",
+            "uuid": "rbad-1",
+            "timestamp": "2026-12-06T21:04:00Z",
+            "cwd": repo_dir.to_string_lossy(),
+            "message": {"content": "redactedbadneedle"}
+        })],
+        false,
+    );
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&bad_redacted)
+        .unwrap()
+        .write_all(b"{corrupt redacted line\n")
+        .unwrap();
+
+    for p in [&main_cwd, &main_branch, &sub_cwd, &wf_branch, &bad_redacted] {
+        backdate(p, 0);
+    }
+
+    let scope_path = fixture.path("scope.toml");
+    fs::write(
+        &scope_path,
+        "schema = 1\ndefault = \"unknown\"\n[[rule]]\nscope = \"personal\"\nrepo = [\"^repo-redacted$\"]\n",
+    )
+    .unwrap();
+    let sync_scoped = || -> Value {
+        serde_json::from_str(&fixture.ok(&[
+            "sync-db",
+            "--scope-config",
+            scope_path.to_str().unwrap(),
+        ]))
+        .unwrap()
+    };
+
+    let init = sync_scoped();
+    assert_eq!(init["changed"], 5);
+    assert_eq!(init["coverage"]["claude"]["status"], "partial");
+
+    let con = fixture.db();
+    let scope_of = |sid: &str| -> String {
+        con.query_row(
+            "SELECT scope FROM sessions WHERE session_id=?",
+            [sid],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let raw_leaks: i64 = con
+        .query_row(
+            "SELECT count(*) FROM sessions WHERE coalesce(cwd,'') LIKE ?1 OR coalesce(branch,'') LIKE ?2",
+            rusqlite::params![format!("%{secret_cwd_seg}%"), format!("%{secret_branch_seg}%")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(raw_leaks, 0);
+
+    let stored_cwd: String = con
+        .query_row(
+            "SELECT cwd FROM sessions WHERE session_id='redacted-main-cwd'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(stored_cwd.contains("[LORE-REDACTED:"));
+    let stored_branch: String = con
+        .query_row(
+            "SELECT branch FROM sessions WHERE session_id='redacted-main-branch'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(stored_branch.contains("[LORE-REDACTED:"));
+
+    let skip_flag = |sid: &str| -> i64 {
+        con.query_row(
+            "SELECT s.stat_skip_ok FROM watermarks w
+             JOIN source_stats s ON s.source_key = w.source_key
+             WHERE w.session_id=?",
+            [sid],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    for sid in [
+        "redacted-main-cwd",
+        "redacted-main-branch",
+        "redactedsub",
+        "redactedwf",
+    ] {
+        assert_eq!(skip_flag(sid), 1, "{sid}");
+    }
+    assert_eq!(skip_flag("redacted-malformed"), -1);
+
+    let max_rev_before: i64 = con
+        .query_row("SELECT coalesce(max(revision),0) FROM delta_log", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let idle = sync_scoped();
+    assert_eq!(idle["changed"], 0);
+    assert_eq!(idle["coverage"]["claude"]["status"], "partial");
+    let max_rev_after: i64 = con
+        .query_row("SELECT coalesce(max(revision),0) FROM delta_log", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(max_rev_after, max_rev_before);
+
+    fs::create_dir_all(repo_dir.join(".git")).unwrap();
+    let after_git = sync_scoped();
+    assert_eq!(after_git["changed"], 3);
+    assert_eq!(scope_of("redacted-main-cwd"), "personal");
+    assert_eq!(scope_of("redactedsub"), "personal");
+    assert_eq!(scope_of("redacted-malformed"), "personal");
+    assert_eq!(scope_of("redacted-main-branch"), "unknown");
+    assert_eq!(scope_of("redactedwf"), "unknown");
+    assert_eq!(
+        con.query_row(
+            "SELECT repo FROM sessions WHERE session_id='redacted-main-cwd'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap(),
+        "repo-redacted"
+    );
+    assert_eq!(sync_scoped()["changed"], 0);
+
+    fs::write(
+        &scope_path,
+        format!(
+            "schema = 1\ndefault = \"unknown\"\n\
+             [[rule]]\nscope = \"fleet\"\npath = [\"{secret_cwd_seg}\"]\n\
+             [[rule]]\nscope = \"company\"\nbranch = [\"{secret_branch_seg}\"]\n"
+        ),
+    )
+    .unwrap();
+    let after_rules = sync_scoped();
+    assert_eq!(after_rules["changed"], 5);
+    assert_eq!(scope_of("redacted-main-cwd"), "fleet");
+    assert_eq!(scope_of("redactedsub"), "fleet");
+    assert_eq!(scope_of("redacted-malformed"), "fleet");
+    assert_eq!(scope_of("redacted-main-branch"), "company");
+    assert_eq!(scope_of("redactedwf"), "company");
+    assert_eq!(sync_scoped()["changed"], 0);
+
+    lines(
+        &main_cwd,
+        &[json!({
+            "type": "user",
+            "uuid": "rmc-appended",
+            "timestamp": "2026-12-06T21:10:00Z",
+            "cwd": repo_dir.to_string_lossy(),
+            "message": {"content": "redactedappendedturnneedle"}
+        })],
+        true,
+    );
+    backdate(&main_cwd, 60);
+    let after_append = sync_scoped();
+    assert_eq!(after_append["changed"], 1);
+    assert_eq!(matches(&con, "redactedappendedturnneedle"), 1);
+    assert_eq!(sync_scoped()["changed"], 0);
+
+    let raw_leaks_after: i64 = con
+        .query_row(
+            "SELECT count(*) FROM sessions WHERE coalesce(cwd,'') LIKE ?1 OR coalesce(branch,'') LIKE ?2",
+            rusqlite::params![format!("%{secret_cwd_seg}%"), format!("%{secret_branch_seg}%")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(raw_leaks_after, 0);
+    fts_integrity(&con);
+}

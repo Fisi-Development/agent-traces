@@ -156,7 +156,7 @@ pub fn validate(raw: &[u8]) -> serde_json::Result<()> {
     decode_as::<Validated>(raw).map(|_| ())
 }
 
-fn decode_as<T: serde::de::DeserializeOwned>(raw: &[u8]) -> serde_json::Result<T> {
+pub(crate) fn decode_as<T: serde::de::DeserializeOwned>(raw: &[u8]) -> serde_json::Result<T> {
     if let Ok(value) = serde_json::from_slice(raw) {
         return Ok(value);
     }

@@ -184,12 +184,19 @@ struct Watermark {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileStamp {
+pub(crate) struct FileStamp {
     size: u64,
     mtime_ns: i64,
     dev: i64,
     ino: i64,
     ctime_ns: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatSkipCheck {
+    Skip,
+    NeedLiveScope,
+    NoSkip,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -375,23 +382,31 @@ impl SyncCache {
         cached: &CachedSource,
         host: &str,
         config: &ScopeConfig,
-    ) -> bool {
+    ) -> StatSkipCheck {
         if !config.explicit {
-            return cached.mark.scope == config.classify_fields("", "", "");
+            return if cached.mark.scope == config.classify_fields("", "", "") {
+                StatSkipCheck::Skip
+            } else {
+                StatSkipCheck::NoSkip
+            };
         }
         if cached.session_host.as_deref() != Some(host) {
-            return false;
+            return StatSkipCheck::NeedLiveScope;
         }
         let cwd = cached.cwd.as_deref().unwrap_or("");
         let branch = cached.branch.as_deref().unwrap_or("");
         if cwd.contains("[LORE-REDACTED:") || branch.contains("[LORE-REDACTED:") {
-            return false;
+            return StatSkipCheck::NeedLiveScope;
         }
         if let Some(scope) = scope_cache
             .get(cwd)
             .and_then(|by_branch| by_branch.get(branch))
         {
-            return cached.mark.scope == scope.as_str();
+            return if cached.mark.scope == scope.as_str() {
+                StatSkipCheck::Skip
+            } else {
+                StatSkipCheck::NoSkip
+            };
         }
         let repo = Self::repo_root_map(repo_roots, cwd);
         let computed = config
@@ -402,28 +417,32 @@ impl SyncCache {
             .entry(cwd.to_owned())
             .or_default()
             .insert(branch.to_owned(), computed);
-        matched
+        if matched {
+            StatSkipCheck::Skip
+        } else {
+            StatSkipCheck::NoSkip
+        }
     }
 
-    fn can_stat_skip_claude(
+    fn claude_stat_skip_check(
         &mut self,
         key: &str,
         stamp: &FileStamp,
         host: &str,
         config: &ScopeConfig,
-    ) -> bool {
+    ) -> StatSkipCheck {
         let Some(cached) = self.sources.get(key) else {
-            return false;
+            return StatSkipCheck::NoSkip;
         };
         if cached.mark.mode != "jsonl"
             || cached.mark.offset != stamp.size
             || !revision_matches(&cached.mark.version, claude::PARSER_REVISION, "claude")
             || !self.owner_ok_strict(key, cached)
         {
-            return false;
+            return StatSkipCheck::NoSkip;
         }
         let Some(stat) = cached.stat.as_ref() else {
-            return false;
+            return StatSkipCheck::NoSkip;
         };
         if stat.stat_skip_ok != STAT_SKIP_ELIGIBLE
             || !stamp_matches_clean(
@@ -432,7 +451,7 @@ impl SyncCache {
                 self.racy_cutoff_ns,
             )
         {
-            return false;
+            return StatSkipCheck::NoSkip;
         }
         Self::scope_matches_parts(
             &mut self.repo_roots,
@@ -441,6 +460,32 @@ impl SyncCache {
             host,
             config,
         )
+    }
+
+    #[cfg(test)]
+    fn can_stat_skip_claude(
+        &mut self,
+        key: &str,
+        stamp: &FileStamp,
+        host: &str,
+        config: &ScopeConfig,
+    ) -> bool {
+        self.claude_stat_skip_check(key, stamp, host, config) == StatSkipCheck::Skip
+    }
+
+    fn claude_live_scope_matches(
+        &mut self,
+        key: &str,
+        cwd: &str,
+        branch: &str,
+        config: &ScopeConfig,
+    ) -> bool {
+        let Some(cached) = self.sources.get(key) else {
+            return false;
+        };
+        let repo = Self::repo_root_map(&mut self.repo_roots, cwd);
+        let computed = config.classify_fields(repo.as_deref().unwrap_or(""), cwd, branch);
+        cached.mark.scope == computed
     }
 
     fn can_stat_skip_antigravity(
@@ -509,11 +554,11 @@ impl SyncCache {
             cached,
             host,
             config,
-        )
+        ) == StatSkipCheck::Skip
     }
 }
 
-fn file_stamp(meta: &fs::Metadata) -> FileStamp {
+pub(crate) fn file_stamp(meta: &fs::Metadata) -> FileStamp {
     let size = meta.len();
     let mtime_ns = meta
         .modified()
@@ -3478,8 +3523,21 @@ fn sync_claude(
         if !full {
             let stamp = file_stamp(&cand.meta);
             let key = source_key(machine, "claude", &cand.home_tilde, &cand.raw_id);
-            if cache.can_stat_skip_claude(&key, &stamp, machine, config) {
-                continue;
+            match cache.claude_stat_skip_check(&key, &stamp, machine, config) {
+                StatSkipCheck::Skip => continue,
+                StatSkipCheck::NeedLiveScope => {
+                    if let Some((cwd, branch)) = claude::read_scope_fields(ctx, &cand.path, &stamp)
+                        && cache.claude_live_scope_matches(
+                            &key,
+                            cwd.as_deref().unwrap_or(""),
+                            branch.as_deref().unwrap_or(""),
+                            config,
+                        )
+                    {
+                        continue;
+                    }
+                }
+                StatSkipCheck::NoSkip => {}
             }
         }
         let Some((row, scope, row_stamp, had_diag)) = extract_claude_row(ctx, &cand, cache, config)
@@ -4318,5 +4376,40 @@ mod tests {
             .unwrap()
             .stat_skip_ok = STAT_SKIP_ELIGIBLE;
         assert!(cache.can_stat_skip_claude(&key2, &after_stamp2, &machine, &config));
+
+        cache.sources.get_mut(&key2).unwrap().cwd = Some("/work/[LORE-REDACTED:github]/app".into());
+        assert_eq!(
+            cache.claude_stat_skip_check(&key2, &after_stamp2, &machine, &config),
+            StatSkipCheck::NeedLiveScope
+        );
+        assert!(cache.claude_live_scope_matches(&key2, "/work/company/app", "", &config));
+        assert!(!cache.claude_live_scope_matches(&key2, "/work/personal/app", "", &config));
+
+        cache.sources.get_mut(&key2).unwrap().cwd = Some("/work/company/app".into());
+        cache.sources.get_mut(&key2).unwrap().branch = Some("feat/[LORE-REDACTED:secret]".into());
+        assert_eq!(
+            cache.claude_stat_skip_check(&key2, &after_stamp2, &machine, &config),
+            StatSkipCheck::NeedLiveScope
+        );
+
+        cache.sources.get_mut(&key2).unwrap().branch = None;
+        cache.sources.get_mut(&key2).unwrap().session_host = Some("other-host".into());
+        assert_eq!(
+            cache.claude_stat_skip_check(&key2, &after_stamp2, &machine, &config),
+            StatSkipCheck::NeedLiveScope
+        );
+
+        cache
+            .sources
+            .get_mut(&key2)
+            .unwrap()
+            .stat
+            .as_mut()
+            .unwrap()
+            .stat_skip_ok = STAT_SKIP_INELIGIBLE;
+        assert_eq!(
+            cache.claude_stat_skip_check(&key2, &after_stamp2, &machine, &config),
+            StatSkipCheck::NoSkip
+        );
     }
 }

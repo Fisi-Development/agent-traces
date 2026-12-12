@@ -2,15 +2,21 @@ use crate::{
     adapters::StoreAdapter,
     context::Context,
     model::{Event, Session},
-    storage::jsonl::{records, tail_lines},
+    storage::jsonl::{Validated, decode_as, records, tail_lines},
+    traces_db::{FileStamp, file_stamp},
     util::{first_prompt, iso, one_line, opt_s, parse_ts, s, truth},
 };
 use anyhow::Result;
 use chrono::{DateTime, Utc};
+use serde::{
+    Deserialize, Deserializer,
+    de::{MapAccess, Visitor},
+};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    fs,
+    fs::{self, File},
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
     sync::LazyLock,
 };
@@ -572,6 +578,119 @@ pub(crate) fn sync_candidates(ctx: &Context) -> Vec<SyncCandidate> {
         ctx.cover("claude", Some(&home), "sessions", "read", None);
     }
     out
+}
+
+const SCOPE_READ_BUF: usize = 4096;
+
+enum ScopeField {
+    Cwd,
+    GitBranch,
+    Other,
+}
+
+impl<'de> Deserialize<'de> for ScopeField {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+        struct FieldVisitor;
+        impl Visitor<'_> for FieldVisitor {
+            type Value = ScopeField;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object key")
+            }
+            fn visit_str<E: serde::de::Error>(
+                self,
+                v: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(match v {
+                    "cwd" => ScopeField::Cwd,
+                    "gitBranch" => ScopeField::GitBranch,
+                    _ => ScopeField::Other,
+                })
+            }
+        }
+        de.deserialize_identifier(FieldVisitor)
+    }
+}
+
+struct ScopeRecord {
+    cwd: Option<Value>,
+    git_branch: Option<Value>,
+}
+
+impl<'de> Deserialize<'de> for ScopeRecord {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+        struct RecordVisitor;
+        impl<'de> Visitor<'de> for RecordVisitor {
+            type Value = ScopeRecord;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut cwd = None;
+                let mut git_branch = None;
+                while let Some(field) = map.next_key::<ScopeField>()? {
+                    match field {
+                        ScopeField::Cwd => cwd = Some(map.next_value::<Value>()?),
+                        ScopeField::GitBranch => git_branch = Some(map.next_value::<Value>()?),
+                        ScopeField::Other => {
+                            let _ = map.next_value::<Validated>()?;
+                        }
+                    }
+                }
+                Ok(ScopeRecord { cwd, git_branch })
+            }
+        }
+        de.deserialize_map(RecordVisitor)
+    }
+}
+
+pub(crate) fn read_scope_fields(
+    ctx: &Context,
+    path: &Path,
+    expected_stamp: &FileStamp,
+) -> Option<(Option<String>, Option<String>)> {
+    ctx.protect_source(path);
+    let file = File::open(path).ok()?;
+    if file_stamp(&file.metadata().ok()?) != *expected_stamp {
+        return None;
+    }
+    let mut reader = BufReader::with_capacity(SCOPE_READ_BUF, file);
+    let mut line = Vec::new();
+    let mut found: Option<(Option<String>, Option<String>)> = None;
+    let mut index = 0usize;
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line).ok()?;
+        if n == 0 {
+            break;
+        }
+        let rec = decode_as::<ScopeRecord>(&line).ok()?;
+        if rec.cwd.as_ref().is_some_and(truth) {
+            found = Some((
+                rec.cwd.as_ref().and_then(Value::as_str).map(str::to_owned),
+                rec.git_branch
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            ));
+            break;
+        }
+        if index > 400 {
+            break;
+        }
+        index += 1;
+    }
+    let post_fd_stamp = file_stamp(&reader.into_inner().metadata().ok()?);
+    if post_fd_stamp != *expected_stamp {
+        return None;
+    }
+    let post_path_stamp = file_stamp(&fs::metadata(path).ok()?);
+    if post_path_stamp != *expected_stamp {
+        return None;
+    }
+    Some(found.unwrap_or((None, None)))
 }
 
 pub(crate) fn build_sync_row(ctx: &Context, cand: &SyncCandidate) -> Option<Session> {
@@ -1440,6 +1559,128 @@ mod tests {
         assert!(
             !ctx.cache_dir.exists(),
             "a resolution miss must not persist an unchanged cache"
+        );
+    }
+
+    #[test]
+    fn read_scope_fields_matches_extract_semantics_and_fallbacks() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ctx = Context::from_env();
+        ctx.home = temp.path().into();
+        ctx.cache_dir = temp.path().join("cache");
+
+        let p1 = temp.path().join("first-cwd.jsonl");
+        let pad = "x".repeat(16 * 1024);
+        fs::write(
+            &p1,
+            format!(
+                "{{\"type\":\"file-history-snapshot\"}}\n\
+                 {{\"type\":\"user\",\"cwd\":\"\"}}\n\
+                 {{\"type\":\"user\",\"cwd\":null}}\n\
+                 {{\"type\":\"user\",\"cwd\":false}}\n\
+                 {{\"type\":\"user\",\"cwd\":0}}\n\
+                 {{\"type\":\"user\",\"cwd\":[]}}\n\
+                 {{\"type\":\"user\",\"cwd\":{{}}}}\n\
+                 {{\"type\":\"user\",\"\\u0063wd\":\"/work/first\",\"\\u0067itBranch\":\"branch-one\",\"extra\":\"hi\x01\"}}\n\
+                 {{\"type\":\"user\",\"cwd\":\"/work/second\",\"gitBranch\":\"branch-two\"}}\n\
+                 {{corrupt-after-cwd\n\
+                 {{\"type\":\"assistant\",\"blob\":\"{pad}\"}}\n"
+            ),
+        )
+        .unwrap();
+        let st1 = file_stamp(&fs::metadata(&p1).unwrap());
+        assert_eq!(
+            read_scope_fields(&ctx, &p1, &st1),
+            Some((Some("/work/first".into()), Some("branch-one".into())))
+        );
+        assert!(ctx.diagnostics.borrow().is_empty());
+
+        let p2 = temp.path().join("no-branch-on-first-cwd.jsonl");
+        fs::write(
+            &p2,
+            "{\"type\":\"user\",\"cwd\":\"/work/only-cwd\"}\n\
+             {\"type\":\"user\",\"cwd\":\"/work/later\",\"gitBranch\":\"later-branch\"}\n",
+        )
+        .unwrap();
+        let st2 = file_stamp(&fs::metadata(&p2).unwrap());
+        assert_eq!(
+            read_scope_fields(&ctx, &p2, &st2),
+            Some((Some("/work/only-cwd".into()), None))
+        );
+
+        let p3 = temp.path().join("non-string-truthy-cwd.jsonl");
+        fs::write(
+            &p3,
+            "{\"type\":\"user\",\"cwd\":true,\"gitBranch\":\"keep-branch\"}\n\
+             {\"type\":\"user\",\"cwd\":\"/work/second\",\"gitBranch\":\"ignore-branch\"}\n",
+        )
+        .unwrap();
+        let st3 = file_stamp(&fs::metadata(&p3).unwrap());
+        assert_eq!(
+            read_scope_fields(&ctx, &p3, &st3),
+            Some((None, Some("keep-branch".into())))
+        );
+
+        let p4 = temp.path().join("dup-keys.jsonl");
+        fs::write(
+            &p4,
+            "{\"cwd\":\"/work/a\",\"cwd\":\"\"}\n\
+             {\"cwd\":\"/work/b\",\"cwd\":\"/work/c\",\"gitBranch\":\"b1\",\"gitBranch\":\"b2\"}\n",
+        )
+        .unwrap();
+        let st4 = file_stamp(&fs::metadata(&p4).unwrap());
+        assert_eq!(
+            read_scope_fields(&ctx, &p4, &st4),
+            Some((Some("/work/c".into()), Some("b2".into())))
+        );
+
+        let p_bound = temp.path().join("bound-401.jsonl");
+        let mut body_401 = String::new();
+        for _ in 0..401 {
+            body_401.push_str("{\"type\":\"progress\"}\n");
+        }
+        body_401.push_str("{\"type\":\"user\",\"cwd\":\"/work/at-401\",\"gitBranch\":\"b401\"}\n");
+        fs::write(&p_bound, &body_401).unwrap();
+        let st_bound = file_stamp(&fs::metadata(&p_bound).unwrap());
+        assert_eq!(
+            read_scope_fields(&ctx, &p_bound, &st_bound),
+            Some((Some("/work/at-401".into()), Some("b401".into())))
+        );
+
+        let p_past = temp.path().join("past-401.jsonl");
+        let mut body_402 = String::new();
+        for _ in 0..402 {
+            body_402.push_str("{\"type\":\"progress\"}\n");
+        }
+        body_402.push_str("{\"type\":\"user\",\"cwd\":\"/work/at-402\",\"gitBranch\":\"b402\"}\n");
+        fs::write(&p_past, &body_402).unwrap();
+        let st_past = file_stamp(&fs::metadata(&p_past).unwrap());
+        assert_eq!(
+            read_scope_fields(&ctx, &p_past, &st_past),
+            Some((None, None))
+        );
+
+        for (name, content) in [
+            ("bad-json.jsonl", "{broken\n{\"cwd\":\"/work/a\"}\n"),
+            ("non-object.jsonl", "[1,2,3]\n{\"cwd\":\"/work/a\"}\n"),
+            (
+                "bad-surrogate.jsonl",
+                "{\"cwd\":\"/work/a\",\"x\":\"\\ud83d\"}\n",
+            ),
+            ("bad-number.jsonl", "{\"cwd\":\"/work/a\",\"x\":1e9999}\n"),
+        ] {
+            let p = temp.path().join(name);
+            fs::write(&p, content).unwrap();
+            let st = file_stamp(&fs::metadata(&p).unwrap());
+            assert_eq!(read_scope_fields(&ctx, &p, &st), None, "{name}");
+        }
+        assert!(ctx.diagnostics.borrow().is_empty());
+
+        let stale = file_stamp(&fs::metadata(&p1).unwrap());
+        assert_eq!(read_scope_fields(&ctx, &p2, &stale), None);
+        assert_eq!(
+            read_scope_fields(&ctx, &temp.path().join("missing.jsonl"), &st2),
+            None
         );
     }
 }
