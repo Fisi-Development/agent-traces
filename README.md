@@ -246,7 +246,7 @@ default seven-day window; from 0.2.8 an explicit `--since` still applies with it
 Session rows include `launch_surface`, `launch_subject`, `launch_launcher`, and
 `launch_parent`, parsed from a launch stamp line `[harbor-launch v1 key=value ...]`
 at the start of a line in the first prompt: the first such stamp within the first 4,000 characters of the
-full first user message (Claude and Codex; other harnesses use the 600-character
+full first user message (Claude, Codex and, from 0.5.14, OpenCode; other harnesses use the 600-character
 `first_prompt` excerpt), so a stamp after a wrapper's header still counts.
 Missing values are null; percent-encoded values are decoded.
 `ls` and `find` accept repeatable `--surface VALUE` and `--launcher VALUE` filters

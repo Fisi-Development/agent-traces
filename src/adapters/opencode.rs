@@ -63,10 +63,25 @@ impl OpenCode {
         } else {
             (String::new(), String::new())
         };
+        let first_user = if db::table_exists(&con, "session_message")? {
+            let columns = db::query(
+                &con,
+                "select name from pragma_table_info('session_message')",
+                &[],
+            )?;
+            let has = |name: &str| columns.iter().any(|col| col["name"].as_str() == Some(name));
+            if ["session_id", "type", "seq", "data"].iter().all(|c| has(c)) {
+                ",(select data from session_message fu where fu.session_id=session_v2.id and fu.type='user' order by fu.seq limit 1) as first_user_data"
+            } else {
+                ""
+            }
+        } else {
+            ""
+        };
         let rows = match db::query(
             &con,
             &format!(
-                "select session_v2.id,session_v2.parent_id,session_v2.directory,session_v2.title,session_v2.model,session_v2.agent,session_v2.time_created,session_v2.time_updated,session_v2.time_archived{watermark_fields} from session_v2{watermark_joins} {filter}"
+                "select session_v2.id,session_v2.parent_id,session_v2.directory,session_v2.title,session_v2.model,session_v2.agent,session_v2.time_created,session_v2.time_updated,session_v2.time_archived{watermark_fields}{first_user} from session_v2{watermark_joins} {filter}"
             ),
             args,
         ) {
@@ -79,6 +94,10 @@ impl OpenCode {
         ctx.cover("opencode", Some(&path), "sessions", "read", None);
         Ok(rows.iter().map(|r| {let model:Value=serde_json::from_str(s(r,"model")).unwrap_or(Value::Null);
             json!({"harness":"opencode","home":ctx.tilde(path.parent().unwrap()),"id":r["id"],"parent":r["parent_id"],"kind":if truth(&r["parent_id"]){"subagent"}else{"main"},"cwd":r["directory"],"branch":null,"title":r["title"],"first_prompt":null,"started":db::stamp(&r["time_created"]),"updated":db::stamp(&r["time_updated"]),"source_version":[r["time_updated"].clone(),r["message_updated"].clone(),r["part_updated"].clone()],"model":model["id"],"path":format!("{}#session={}",ctx.tilde(&path),s(r,"id")),"archived":truth(&r["time_archived"])})
+        }).zip(rows.iter()).map(|(mut row,r):(Value,_)|{
+            let text=serde_json::from_str::<Value>(s(r,"first_user_data")).ok().and_then(|d|opt_s(&d,"text")).unwrap_or_default();
+            for (key,value) in crate::launch::fields(&text){row[key]=value;}
+            row
         }).collect())
     }
 }
@@ -427,6 +446,38 @@ INSERT INTO session_v2 VALUES('child','main','/repo','Child',NULL,'agent',170000
         // The result carries its call's id, so `show --full` can pair them.
         assert_eq!(events[0].id.as_deref(), Some("call"));
         assert_eq!(events[1].tool_use_id.as_deref(), Some("call"));
+    }
+
+    #[test]
+    fn opencode_reads_launch_stamp_from_first_user_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = Context::from_env();
+        ctx.home = dir.path().into();
+        let data_home = dir.path().join("fixture-xdg");
+        let path = data_home.join("opencode").join("opencode.db");
+        ctx.data_home = Some(data_home);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let con = rusqlite::Connection::open(&path).unwrap();
+        con.execute_batch(
+            "PRAGMA journal_mode=WAL;CREATE TABLE session_v2(id TEXT,parent_id TEXT,directory TEXT,title TEXT,model TEXT,agent TEXT,time_created INTEGER,time_updated INTEGER,time_archived INTEGER);
+CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,seq INTEGER,time_created INTEGER,time_updated INTEGER,data TEXT);
+INSERT INTO session_v2 VALUES('stamped',NULL,'/repo','T',NULL,'build',1700000000000,1700000009000,NULL);
+INSERT INTO session_v2 VALUES('plain',NULL,'/repo','T',NULL,'build',1700000000000,1700000009000,NULL);
+INSERT INTO session_message VALUES('a2','stamped','user',7,1700000002000,1700000002000,'{\"text\":\"[harbor-launch v1 surface=labs subject=charter:other launcher=t3-workflow]\\nlater\"}');
+INSERT INTO session_message VALUES('a0','stamped','system',1,1700000000000,1700000000000,'{\"text\":\"[harbor-launch v1 surface=wrong subject=charter:wrong]\"}');
+INSERT INTO session_message VALUES('a1','stamped','user',5,1700000001000,1700000001000,'{\"text\":\"[harbor-launch v1 surface=labs subject=charter:labs-exploration launcher=t3-workflow]\\nSwarm lane: d1\"}');
+INSERT INTO session_message VALUES('b1','plain','user',1,1700000001000,1700000001000,'{\"text\":\"run it\"}');",
+        )
+        .unwrap();
+        let stamped = &OpenCode.resolve(&ctx, "stamped").unwrap()[0];
+        assert_eq!(stamped["launch_surface"], "labs");
+        assert_eq!(stamped["launch_subject"], "charter:labs-exploration");
+        assert_eq!(stamped["launch_launcher"], "t3-workflow");
+        assert!(stamped["launch_parent"].is_null());
+        let plain = &OpenCode.resolve(&ctx, "plain").unwrap()[0];
+        assert!(plain["launch_subject"].is_null());
+        let legacy = crate::core::legacy_row(stamped);
+        assert_eq!(legacy["launch_subject"], "charter:labs-exploration");
     }
 
     /// OpenCode 2.x (seen on 2.4.5) leaves `session_message.data.content` empty and writes
