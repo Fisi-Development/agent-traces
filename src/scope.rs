@@ -407,11 +407,18 @@ impl ScopeConfig {
         })
     }
 
-    pub(crate) fn classify(&self, row: &Value) -> &str {
-        let repo = s(row, "repo").trim_end_matches(['\r', '\n']);
-        let cwd = s(row, "cwd").replace('\\', "/");
-        let cwd = cwd.trim_end_matches(['\r', '\n']);
-        let branch = s(row, "branch").trim_end_matches(['\r', '\n']);
+    pub(crate) fn classify_fields(&self, repo: &str, cwd: &str, branch: &str) -> &str {
+        if self.rules.is_empty() {
+            return &self.default;
+        }
+        let repo = repo.trim_end_matches(['\r', '\n']);
+        let cwd_norm: std::borrow::Cow<'_, str> = if cwd.contains('\\') {
+            std::borrow::Cow::Owned(cwd.replace('\\', "/"))
+        } else {
+            std::borrow::Cow::Borrowed(cwd)
+        };
+        let cwd = cwd_norm.trim_end_matches(['\r', '\n']);
+        let branch = branch.trim_end_matches(['\r', '\n']);
         let fields = [repo, cwd, branch];
         self.rules
             .iter()
@@ -422,6 +429,10 @@ impl ScopeConfig {
                     .any(|(field, pattern)| !field.is_empty() && pattern.is_match(field))
             })
             .map_or(&self.default, |(scope, _)| scope)
+    }
+
+    pub(crate) fn classify(&self, row: &Value) -> &str {
+        self.classify_fields(s(row, "repo"), s(row, "cwd"), s(row, "branch"))
     }
 }
 

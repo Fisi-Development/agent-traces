@@ -23,6 +23,16 @@ pub fn locate(path: &Path) -> PathBuf {
     if zst.exists() { zst } else { path.to_owned() }
 }
 
+pub fn locate_with_metadata(path: &Path) -> Option<(PathBuf, std::fs::Metadata)> {
+    if let Ok(meta) = std::fs::metadata(path) {
+        return Some((path.to_owned(), meta));
+    }
+    let mut zst = path.as_os_str().to_owned();
+    zst.push(".zst");
+    let zst = PathBuf::from(zst);
+    std::fs::metadata(&zst).ok().map(|meta| (zst, meta))
+}
+
 pub fn exists(path: &Path) -> bool {
     locate(path).exists()
 }

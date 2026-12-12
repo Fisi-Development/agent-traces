@@ -1463,3 +1463,763 @@ fn early_rewrite_with_growth_preserved_mtime_and_antigravity_meta_cache_refresh(
     assert_eq!(matches(&con, "expandedm3"), 1);
     assert_eq!(matches(&con, "expandedm4"), 1);
 }
+
+#[cfg(unix)]
+#[test]
+fn stat_first_claude_detects_scope_repo_branch_redacted_cwd_multihost_and_revision() {
+    let fixture = Fixture::new();
+    let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let backdate = |p: &Path| {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+    };
+
+    let repo_dir = fixture.path("work/repo-alpha");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let s1 = fixture.path(".claude/projects/sample/scope-s1.jsonl");
+    lines(
+        &s1,
+        &[json!({
+            "type": "user",
+            "uuid": "u-s1",
+            "timestamp": "2026-12-06T21:00:00Z",
+            "cwd": repo_dir.to_string_lossy(),
+            "gitBranch": "feature-x",
+            "message": {"content": "hello scope"}
+        })],
+        false,
+    );
+    backdate(&s1);
+
+    let secret_seg = ["ghp_", &"x".repeat(36)].concat();
+    let secret_cwd = format!("/work/{secret_seg}/proj");
+    let s2 = fixture.path(".claude/projects/sample/scope-s2.jsonl");
+    lines(
+        &s2,
+        &[json!({
+            "type": "user",
+            "uuid": "u-s2",
+            "timestamp": "2026-12-06T21:00:01Z",
+            "cwd": secret_cwd,
+            "message": {"content": "hello redacted cwd"}
+        })],
+        false,
+    );
+    backdate(&s2);
+
+    let scope_path = fixture.path("scope.toml");
+    fs::write(
+        &scope_path,
+        "schema = 1\ndefault = \"unknown\"\n[[rule]]\nscope = \"personal\"\nrepo = [\"^repo-alpha$\"]\n",
+    )
+    .unwrap();
+    let sync_scoped = || -> Value {
+        serde_json::from_str(&fixture.ok(&[
+            "sync-db",
+            "--scope-config",
+            scope_path.to_str().unwrap(),
+        ]))
+        .unwrap()
+    };
+
+    assert_eq!(sync_scoped()["changed"], 2);
+    let con = fixture.db();
+    let scope_of = |sid: &str| -> String {
+        con.query_row(
+            "SELECT scope FROM sessions WHERE session_id=?",
+            [sid],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(scope_of("scope-s1"), "unknown");
+    assert_eq!(sync_scoped()["changed"], 0);
+
+    fs::create_dir_all(repo_dir.join(".git")).unwrap();
+    assert_eq!(sync_scoped()["changed"], 1);
+    assert_eq!(scope_of("scope-s1"), "personal");
+    assert_eq!(
+        con.query_row(
+            "SELECT repo FROM sessions WHERE session_id='scope-s1'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "repo-alpha"
+    );
+    assert_eq!(sync_scoped()["changed"], 0);
+
+    fs::write(
+        &scope_path,
+        "schema = 1\ndefault = \"unknown\"\n[[rule]]\nscope = \"company\"\nbranch = [\"^feature-x$\"]\n",
+    )
+    .unwrap();
+    assert_eq!(sync_scoped()["changed"], 1);
+    assert_eq!(scope_of("scope-s1"), "company");
+    assert_eq!(sync_scoped()["changed"], 0);
+
+    fs::write(
+        &scope_path,
+        format!(
+            "schema = 1\ndefault = \"unknown\"\n[[rule]]\nscope = \"company\"\nbranch = [\"^feature-x$\"]\n[[rule]]\nscope = \"fleet\"\npath = [\"{secret_seg}\"]\n"
+        ),
+    )
+    .unwrap();
+    assert_eq!(sync_scoped()["changed"], 1);
+    assert_eq!(scope_of("scope-s2"), "fleet");
+
+    assert_eq!(fixture.sync()["changed"], 2);
+    assert_eq!(scope_of("scope-s1"), "unknown");
+    assert_eq!(scope_of("scope-s2"), "unknown");
+    assert_eq!(fixture.sync()["changed"], 0);
+
+    let old_ver: String = con
+        .query_row(
+            "SELECT source_version FROM watermarks WHERE session_id='scope-s1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let downgraded = format!(
+        "v1:{}",
+        old_ver.split_once(':').map_or(old_ver.as_str(), |(_, b)| b)
+    );
+    con.execute(
+        "UPDATE watermarks SET source_version=? WHERE session_id='scope-s1'",
+        [&downgraded],
+    )
+    .unwrap();
+    assert_eq!(fixture.sync()["changed"], 1);
+    let upgraded: String = con
+        .query_row(
+            "SELECT source_version FROM watermarks WHERE session_id='scope-s1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(upgraded, old_ver);
+
+    con.execute(
+        "INSERT INTO session_hosts VALUES('scope-s1','newer-host','other-key','2099-01-01T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+    con.execute(
+        "UPDATE sessions SET host='newer-host', cwd='/other/place', branch='other' WHERE session_id='scope-s1'",
+        [],
+    )
+    .unwrap();
+    fs::write(
+        &scope_path,
+        "schema = 1\ndefault = \"unknown\"\n[[rule]]\nscope = \"company\"\nbranch = [\"^feature-x$\"]\n",
+    )
+    .unwrap();
+    assert_eq!(sync_scoped()["changed"], 1);
+    let wm_scope: String = con
+        .query_row(
+            "SELECT scope FROM watermarks WHERE session_id='scope-s1' AND host='sample-host'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(wm_scope, "company");
+}
+
+#[cfg(unix)]
+#[test]
+fn stat_first_preserves_dedupe_subagents_malformed_and_antigravity_summary_removal() {
+    let fixture = Fixture::new();
+    let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let backdate = |p: &Path| {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+    };
+
+    let home_a = fixture.path(".claude/projects/sample/dup-session.jsonl");
+    let home_b = fixture.path(".claude-alt/projects/sample/dup-session.jsonl");
+    lines(
+        &home_a,
+        &[json!({
+            "type": "user",
+            "uuid": "da-1",
+            "timestamp": "2026-12-06T21:00:00Z",
+            "cwd": "/work/sample",
+            "message": {"content": "winneralpha first copy"}
+        })],
+        false,
+    );
+    lines(
+        &home_b,
+        &[json!({
+            "type": "user",
+            "uuid": "db-1",
+            "timestamp": "2026-12-06T21:00:00Z",
+            "cwd": "/work/sample",
+            "message": {"content": "small"}
+        })],
+        false,
+    );
+    let sub1 = fixture.path(".claude/projects/sample/dup-session/subagents/agent-subone.jsonl");
+    let wfsub = fixture
+        .path(".claude/projects/sample/dup-session/subagents/workflows/wf1/agent-wfsubone.jsonl");
+    lines(
+        &sub1,
+        &[json!({
+            "type": "user",
+            "uuid": "sub-1",
+            "timestamp": "2026-12-06T21:01:00Z",
+            "cwd": "/work/sample",
+            "message": {"content": "subagentmarker"}
+        })],
+        false,
+    );
+    lines(
+        &wfsub,
+        &[json!({
+            "type": "user",
+            "uuid": "wf-1",
+            "timestamp": "2026-12-06T21:02:00Z",
+            "cwd": "/work/sample",
+            "message": {"content": "workflowsubmarker"}
+        })],
+        false,
+    );
+    for p in [&home_a, &home_b, &sub1, &wfsub] {
+        backdate(p);
+    }
+
+    let first = fixture.sync();
+    assert_eq!(first["changed"], 3);
+    assert_eq!(first["coverage"]["claude"]["sessions"], 3);
+    let con = fixture.db();
+    assert_eq!(matches(&con, "winneralpha"), 1);
+    assert_eq!(matches(&con, "subagentmarker"), 1);
+    assert_eq!(matches(&con, "workflowsubmarker"), 1);
+    assert_eq!(fixture.sync()["changed"], 0);
+
+    lines(
+        &home_b,
+        &[json!({
+            "type": "user",
+            "uuid": "db-2",
+            "timestamp": "2026-12-06T21:05:00Z",
+            "cwd": "/work/sample",
+            "message": {"content": "winnerbravo overtaken in alt home with extra length"}
+        })],
+        true,
+    );
+    backdate(&home_b);
+    assert_eq!(fixture.sync()["changed"], 1);
+    assert_eq!(matches(&con, "winnerbravo"), 1);
+    assert_eq!(matches(&con, "winneralpha"), 0);
+    assert_eq!(fixture.sync()["changed"], 0);
+
+    fs::remove_file(&home_b).unwrap();
+    assert_eq!(fixture.sync()["changed"], 1);
+    assert_eq!(matches(&con, "winneralpha"), 1);
+    assert_eq!(matches(&con, "winnerbravo"), 0);
+
+    let bad = fixture.path(".claude/projects/sample/malformed-s.jsonl");
+    lines(
+        &bad,
+        &[json!({
+            "type": "user",
+            "uuid": "mal-1",
+            "timestamp": "2026-12-06T21:00:00Z",
+            "cwd": "/work/sample",
+            "message": {"content": "validline"}
+        })],
+        false,
+    );
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&bad)
+        .unwrap()
+        .write_all(b"{corrupt json line\n")
+        .unwrap();
+    backdate(&bad);
+    let mal_first = fixture.sync();
+    assert_eq!(mal_first["changed"], 1);
+    assert_eq!(mal_first["coverage"]["claude"]["status"], "partial");
+    let mal_second = fixture.sync();
+    assert_eq!(mal_second["changed"], 0);
+    assert_eq!(mal_second["coverage"]["claude"]["status"], "partial");
+
+    let ag_home = fixture.path(".gemini/antigravity-cli");
+    let ag_log = ag_home.join("brain/ag-sum/.system_generated/logs/transcript.jsonl");
+    lines(
+        &ag_log,
+        &[json!({
+            "step_index": 0,
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "created_at": "2026-12-06T21:00:00Z",
+            "content": "agprompt"
+        })],
+        false,
+    );
+    backdate(&ag_log);
+    let sum_db = fixture.source(
+        ".gemini/antigravity-cli/conversation_summaries.db",
+        "CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, workspace_uris TEXT, last_modified_time TEXT, parent_conversation_id TEXT, status TEXT);
+         INSERT INTO conversation_summaries VALUES('ag-sum','SummaryTitle',NULL,NULL,'2026-12-10T12:00:00Z',NULL,'completed');",
+    );
+    assert_eq!(fixture.sync()["changed"], 1);
+    assert_eq!(
+        con.query_row(
+            "SELECT title FROM sessions WHERE session_id='ag-sum'",
+            [],
+            |r| r.get::<_, Option<String>>(0)
+        )
+        .unwrap(),
+        Some("SummaryTitle".into())
+    );
+    assert_eq!(fixture.sync()["changed"], 0);
+
+    sum_db
+        .execute(
+            "DELETE FROM conversation_summaries WHERE conversation_id='ag-sum'",
+            [],
+        )
+        .unwrap();
+    drop(sum_db);
+    assert_eq!(fixture.sync()["changed"], 1);
+    assert_eq!(
+        con.query_row(
+            "SELECT title FROM sessions WHERE session_id='ag-sum'",
+            [],
+            |r| r.get::<_, Option<String>>(0)
+        )
+        .unwrap(),
+        None
+    );
+
+    let mut before = events(&con);
+    before.sort();
+    let full_out: Value = serde_json::from_str(&fixture.ok(&["sync-db", "--full"])).unwrap();
+    assert_eq!(full_out["changed"], 5);
+    let mut after = events(&con);
+    after.sort();
+    assert_eq!(after, before);
+    fts_integrity(&con);
+}
+
+#[cfg(unix)]
+#[test]
+fn malformed_jsonl_preserves_stat_and_detects_same_size_early_repair() {
+    let fixture = Fixture::new();
+    let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let backdate = |p: &Path, offset_secs: u64| {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(old_time + std::time::Duration::from_secs(offset_secs))
+            .unwrap();
+    };
+    let pad = "z".repeat(7000);
+
+    let claude_path = fixture.path(".claude/projects/sample/repair-claude.jsonl");
+    fs::create_dir_all(claude_path.parent().unwrap()).unwrap();
+    let claude_good_line = serde_json::to_string(&json!({
+        "type": "user",
+        "uuid": "rc-2",
+        "timestamp": "2026-12-06T21:00:01Z",
+        "cwd": "/work/sample",
+        "message": {"content": "clauderepairedneedle"}
+    }))
+    .unwrap();
+    let claude_bad_line = format!("X{}", &claude_good_line[1..]);
+    let claude_head = serde_json::to_string(&json!({
+        "type": "user",
+        "uuid": "rc-1",
+        "timestamp": "2026-12-06T21:00:00Z",
+        "cwd": "/work/sample",
+        "message": {"content": "claudebeforeneedle"}
+    }))
+    .unwrap();
+    let claude_tail = serde_json::to_string(&json!({
+        "type": "assistant",
+        "uuid": "rc-3",
+        "timestamp": "2026-12-06T21:00:02Z",
+        "message": {"content": [{"type": "text", "text": pad}]}
+    }))
+    .unwrap();
+    let claude_broken = format!("{claude_head}\n{claude_bad_line}\n{claude_tail}\n");
+    let claude_repaired = format!("{claude_head}\n{claude_good_line}\n{claude_tail}\n");
+    assert_eq!(claude_broken.len(), claude_repaired.len());
+    assert_eq!(
+        &claude_broken.as_bytes()[claude_broken.len() - 4096..],
+        &claude_repaired.as_bytes()[claude_repaired.len() - 4096..]
+    );
+    fs::write(&claude_path, &claude_broken).unwrap();
+    backdate(&claude_path, 0);
+
+    let codex_path = fixture.path(".codex/sessions/2026/12/06/rollout-repair-codex.jsonl");
+    fs::create_dir_all(codex_path.parent().unwrap()).unwrap();
+    let codex_meta = serde_json::to_string(&json!({
+        "timestamp": "2026-12-06T21:00:00Z",
+        "type": "session_meta",
+        "payload": {"id": "repair-codex", "cwd": "/work/sample"}
+    }))
+    .unwrap();
+    let codex_good_line = serde_json::to_string(&json!({
+        "timestamp": "2026-12-06T21:00:01Z",
+        "type": "response_item",
+        "payload": {"type": "message", "role": "user", "content": [{"text": "codexrepairedneedle"}]}
+    }))
+    .unwrap();
+    let codex_bad_line = format!("X{}", &codex_good_line[1..]);
+    let codex_tail = serde_json::to_string(&json!({
+        "timestamp": "2026-12-06T21:00:02Z",
+        "type": "response_item",
+        "payload": {"type": "message", "role": "assistant", "content": [{"text": pad}]}
+    }))
+    .unwrap();
+    let codex_broken = format!("{codex_meta}\n{codex_bad_line}\n{codex_tail}\n");
+    let codex_repaired = format!("{codex_meta}\n{codex_good_line}\n{codex_tail}\n");
+    assert_eq!(codex_broken.len(), codex_repaired.len());
+    assert_eq!(
+        &codex_broken.as_bytes()[codex_broken.len() - 4096..],
+        &codex_repaired.as_bytes()[codex_repaired.len() - 4096..]
+    );
+    fs::write(&codex_path, &codex_broken).unwrap();
+    backdate(&codex_path, 0);
+
+    let first = fixture.sync();
+    assert_eq!(first["changed"], 2);
+    assert_eq!(first["coverage"]["claude"]["status"], "partial");
+    assert_eq!(first["coverage"]["codex"]["status"], "partial");
+    let con = fixture.db();
+    assert_eq!(matches(&con, "clauderepairedneedle"), 0);
+    assert_eq!(matches(&con, "codexrepairedneedle"), 0);
+    let stat_rows: Vec<(String, i64)> = {
+        let mut stmt = con
+            .prepare(
+                "SELECT w.session_id, s.stat_skip_ok
+                 FROM watermarks w
+                 JOIN source_stats s ON s.source_key = w.source_key
+                 ORDER BY w.session_id",
+            )
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(
+        stat_rows,
+        vec![
+            ("repair-claude".to_owned(), -1),
+            ("repair-codex".to_owned(), -1),
+        ]
+    );
+
+    let second = fixture.sync();
+    assert_eq!(second["changed"], 0);
+    assert_eq!(second["coverage"]["claude"]["status"], "partial");
+
+    fs::write(&claude_path, &claude_repaired).unwrap();
+    backdate(&claude_path, 60);
+    fs::write(&codex_path, &codex_repaired).unwrap();
+    backdate(&codex_path, 60);
+
+    let third = fixture.sync();
+    assert_eq!(third["changed"], 2);
+    assert_eq!(third["coverage"]["claude"]["status"], "read");
+    assert_eq!(third["coverage"]["codex"]["status"], "read");
+    assert_eq!(matches(&con, "clauderepairedneedle"), 1);
+    assert_eq!(matches(&con, "codexrepairedneedle"), 1);
+    let claude_skip_ok: i64 = con
+        .query_row(
+            "SELECT s.stat_skip_ok FROM watermarks w
+             JOIN source_stats s ON s.source_key = w.source_key
+             WHERE w.session_id='repair-claude'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(claude_skip_ok, 1);
+
+    let fourth = fixture.sync();
+    assert_eq!(fourth["changed"], 0);
+    assert_eq!(fourth["coverage"]["claude"]["status"], "read");
+    assert_eq!(fourth["coverage"]["codex"]["status"], "read");
+    fts_integrity(&con);
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_cache_upgrade_corrects_stale_scope_and_cwd_and_preserves_malformed_diagnostics() {
+    let fixture = Fixture::new();
+    let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let backdate = |p: &Path| {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+    };
+    let downgrade_source_stats_to_0510 = |con: &Connection| {
+        con.execute_batch(
+            "CREATE TABLE source_stats_legacy(
+                source_key TEXT PRIMARY KEY,
+                size INTEGER NOT NULL,
+                mtime_ns INTEGER NOT NULL,
+                dev INTEGER NOT NULL,
+                ino INTEGER NOT NULL,
+                ctime_ns INTEGER NOT NULL,
+                full_size INTEGER,
+                full_mtime_ns INTEGER,
+                full_dev INTEGER,
+                full_ino INTEGER,
+                full_ctime_ns INTEGER,
+                full_tail_hash TEXT,
+                max_step_index INTEGER
+            );
+            INSERT INTO source_stats_legacy
+            SELECT source_key,size,mtime_ns,dev,ino,ctime_ns,full_size,full_mtime_ns,
+                   full_dev,full_ino,full_ctime_ns,full_tail_hash,max_step_index
+            FROM source_stats;
+            DROP TABLE source_stats;
+            ALTER TABLE source_stats_legacy RENAME TO source_stats;",
+        )
+        .unwrap();
+    };
+
+    let clean = fixture.path(".claude/projects/sample/clean-legacy.jsonl");
+    lines(
+        &clean,
+        &[json!({
+            "type": "user",
+            "uuid": "lg-1",
+            "timestamp": "2026-12-06T21:00:00Z",
+            "cwd": "/work/personal/app",
+            "message": {"content": "cleanlegacy"}
+        })],
+        false,
+    );
+    let bad = fixture.path(".claude/projects/sample/bad-legacy.jsonl");
+    lines(
+        &bad,
+        &[json!({
+            "type": "user",
+            "uuid": "lg-2",
+            "timestamp": "2026-12-06T21:00:01Z",
+            "cwd": "/work/personal/app",
+            "message": {"content": "badlegacy"}
+        })],
+        false,
+    );
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&bad)
+        .unwrap()
+        .write_all(b"{corrupt legacy json\n")
+        .unwrap();
+    let poisoned = fixture.path(".claude/projects/sample/poisoned-legacy.jsonl");
+    lines(
+        &poisoned,
+        &[json!({
+            "type": "user",
+            "uuid": "lg-3",
+            "timestamp": "2026-12-06T21:00:02Z",
+            "cwd": "/work/company/app",
+            "message": {"content": "poisonedlegacy"}
+        })],
+        false,
+    );
+    for p in [&clean, &bad, &poisoned] {
+        backdate(p);
+    }
+
+    let scope_path = fixture.path("scope.toml");
+    fs::write(
+        &scope_path,
+        "schema = 1\ndefault = \"personal\"\n[[rule]]\nscope = \"company\"\npath = [\"/work/company\"]\n",
+    )
+    .unwrap();
+    let sync_scoped = || -> Value {
+        serde_json::from_str(&fixture.ok(&[
+            "sync-db",
+            "--scope-config",
+            scope_path.to_str().unwrap(),
+        ]))
+        .unwrap()
+    };
+
+    let init = sync_scoped();
+    assert_eq!(init["changed"], 3);
+    assert_eq!(init["coverage"]["claude"]["status"], "partial");
+
+    let con = fixture.db();
+    let rev_before = |sid: &str| -> i64 {
+        con.query_row(
+            "SELECT coalesce(max(revision),0) FROM delta_log WHERE session_id=?",
+            [sid],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let clean_rev = rev_before("clean-legacy");
+    let bad_rev = rev_before("bad-legacy");
+
+    con.execute(
+        "UPDATE sessions SET scope='personal', cwd=NULL WHERE session_id='poisoned-legacy'",
+        [],
+    )
+    .unwrap();
+    con.execute(
+        "UPDATE events SET scope='personal' WHERE session_id='poisoned-legacy'",
+        [],
+    )
+    .unwrap();
+    con.execute(
+        "UPDATE watermarks SET scope='personal' WHERE session_id='poisoned-legacy'",
+        [],
+    )
+    .unwrap();
+    downgrade_source_stats_to_0510(&con);
+
+    let upgraded = sync_scoped();
+    assert_eq!(upgraded["changed"], 1);
+    assert_eq!(upgraded["coverage"]["claude"]["status"], "partial");
+    assert_eq!(rev_before("clean-legacy"), clean_rev);
+    assert_eq!(rev_before("bad-legacy"), bad_rev);
+
+    let poisoned_scope: String = con
+        .query_row(
+            "SELECT scope FROM sessions WHERE session_id='poisoned-legacy'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let poisoned_bad_events: i64 = con
+        .query_row(
+            "SELECT count(*) FROM events WHERE session_id='poisoned-legacy' AND scope!='company'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(poisoned_scope, "company");
+    assert_eq!(poisoned_bad_events, 0);
+
+    let skip_flag = |sid: &str| -> i64 {
+        con.query_row(
+            "SELECT s.stat_skip_ok FROM watermarks w
+             JOIN source_stats s ON s.source_key = w.source_key
+             WHERE w.session_id=?",
+            [sid],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(skip_flag("clean-legacy"), 1);
+    assert_eq!(skip_flag("poisoned-legacy"), 1);
+    assert_eq!(skip_flag("bad-legacy"), 0);
+
+    let repeat = sync_scoped();
+    assert_eq!(repeat["changed"], 0);
+    assert_eq!(repeat["coverage"]["claude"]["status"], "partial");
+    assert_eq!(rev_before("clean-legacy"), clean_rev);
+    assert_eq!(rev_before("bad-legacy"), bad_rev);
+
+    let stale_cwd = fixture.path(".claude/projects/sample/stale-cwd-legacy.jsonl");
+    lines(
+        &stale_cwd,
+        &[json!({
+            "type": "user",
+            "uuid": "lg-4",
+            "timestamp": "2026-12-06T21:00:03Z",
+            "cwd": "/work/company/other",
+            "message": {"content": "stalecwdlegacy"}
+        })],
+        false,
+    );
+    backdate(&stale_cwd);
+    assert_eq!(fixture.sync()["changed"], 4);
+    con.execute(
+        "UPDATE sessions SET cwd=NULL WHERE session_id='stale-cwd-legacy'",
+        [],
+    )
+    .unwrap();
+    downgrade_source_stats_to_0510(&con);
+
+    assert_eq!(fixture.sync()["changed"], 1);
+    let repaired_cwd: Option<String> = con
+        .query_row(
+            "SELECT cwd FROM sessions WHERE session_id='stale-cwd-legacy'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(repaired_cwd.as_deref(), Some("/work/company/other"));
+
+    let scoped_after = sync_scoped();
+    assert_eq!(scoped_after["changed"], 4);
+    let stale_cwd_scope: String = con
+        .query_row(
+            "SELECT scope FROM sessions WHERE session_id='stale-cwd-legacy'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stale_cwd_scope, "company");
+    fts_integrity(&con);
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_workflow_ignores_non_regular_files_including_fifo() {
+    let fixture = Fixture::new();
+    let main_log = fixture.path(".claude/projects/sample/wf-parent.jsonl");
+    let wf_dir = fixture.path(".claude/projects/sample/wf-parent/subagents/workflows/wf1");
+    let good_wf = wf_dir.join("agent-goodwf.jsonl");
+    let fifo_wf = wf_dir.join("agent-fifo.jsonl");
+    let dir_wf = wf_dir.join("agent-dir.jsonl");
+
+    lines(
+        &main_log,
+        &[json!({
+            "type": "user",
+            "uuid": "wfp-1",
+            "timestamp": "2026-12-06T21:00:00Z",
+            "cwd": "/work/sample",
+            "message": {"content": "wfparentprompt"}
+        })],
+        false,
+    );
+    lines(
+        &good_wf,
+        &[json!({
+            "type": "user",
+            "uuid": "wfg-1",
+            "timestamp": "2026-12-06T21:01:00Z",
+            "cwd": "/work/sample",
+            "message": {"content": "wfgoodprompt"}
+        })],
+        false,
+    );
+    fs::create_dir_all(&dir_wf).unwrap();
+    let status = Command::new("mkfifo").arg(&fifo_wf).status().unwrap();
+    assert!(status.success());
+
+    let out = fixture.sync();
+    assert_eq!(out["changed"], 2);
+    assert_eq!(out["coverage"]["claude"]["sessions"], 2);
+    assert_eq!(out["coverage"]["claude"]["status"], "read");
+    let con = fixture.db();
+    assert_eq!(matches(&con, "wfparentprompt"), 1);
+    assert_eq!(matches(&con, "wfgoodprompt"), 1);
+    assert_eq!(fixture.sync()["changed"], 0);
+    fts_integrity(&con);
+}

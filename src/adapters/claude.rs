@@ -131,48 +131,177 @@ pub(crate) fn body(v: &Value) -> String {
         crate::util::python_json(v)
     }
 }
-fn top_files(ctx: &Context, home: &Path) -> Vec<PathBuf> {
-    entries(ctx, &home.join("projects"))
-        .iter()
-        .filter(|p| p.is_dir())
-        .flat_map(|p| entries(ctx, p))
-        .filter(|p| p.extension().is_some_and(|s| s == "jsonl") && p.is_file())
-        .collect()
+fn entry_is_dir(entry: &fs::DirEntry, path: &Path) -> bool {
+    match entry.file_type() {
+        Ok(ft) if ft.is_dir() => true,
+        Ok(ft) if !ft.is_symlink() => false,
+        _ => path.is_dir(),
+    }
 }
+
+fn entry_is_file(entry: &fs::DirEntry, path: &Path) -> bool {
+    match entry.file_type() {
+        Ok(ft) if ft.is_file() => true,
+        Ok(ft) if !ft.is_symlink() => false,
+        _ => path.is_file(),
+    }
+}
+
+fn is_agent_jsonl_name(name: &std::ffi::OsStr) -> bool {
+    let text = name.to_string_lossy();
+    text.starts_with("agent-") && Path::new(name).extension().is_some_and(|e| e == "jsonl")
+}
+
 fn agents(ctx: &Context, dir: &Path) -> Vec<PathBuf> {
-    let mut out = entries(ctx, dir)
-        .into_iter()
-        .filter(|p| {
-            p.file_name()
-                .is_some_and(|n| n.to_string_lossy().starts_with("agent-"))
-                && p.extension().is_some_and(|e| e == "jsonl")
-                && p.is_file()
-        })
-        .collect::<Vec<_>>();
-    for w in entries(ctx, &dir.join("workflows")) {
-        out.extend(entries(ctx, &w).into_iter().filter(|p| {
-            p.file_name()
-                .is_some_and(|n| n.to_string_lossy().starts_with("agent-"))
-                && p.extension().is_some_and(|e| e == "jsonl")
-                && p.is_file()
-        }));
+    let read = match fs::read_dir(dir) {
+        Ok(read) => read,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                ctx.diagnostic("store_unreadable", None, Some(dir), e.to_string());
+            }
+            return vec![];
+        }
+    };
+    let mut out = Vec::new();
+    let mut has_workflows = false;
+    for entry in read {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                ctx.diagnostic("store_unreadable", None, Some(dir), e.to_string());
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        if name == "workflows" {
+            has_workflows = true;
+            continue;
+        }
+        if is_agent_jsonl_name(&name) {
+            let path = entry.path();
+            if entry_is_file(&entry, &path) {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    if has_workflows {
+        for w in entries(ctx, &dir.join("workflows")) {
+            let read_w = match fs::read_dir(&w) {
+                Ok(r) => r,
+                Err(e) => {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        ctx.diagnostic("store_unreadable", None, Some(&w), e.to_string());
+                    }
+                    continue;
+                }
+            };
+            let mut w_files = Vec::new();
+            for entry in read_w {
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(e) => {
+                        ctx.diagnostic("store_unreadable", None, Some(&w), e.to_string());
+                        continue;
+                    }
+                };
+                if is_agent_jsonl_name(&entry.file_name()) {
+                    let path = entry.path();
+                    if entry_is_file(&entry, &path) {
+                        w_files.push(path);
+                    }
+                }
+            }
+            w_files.sort();
+            out.extend(w_files);
+        }
     }
     out
 }
-fn sub_files(ctx: &Context, home: &Path) -> Vec<PathBuf> {
-    entries(ctx, &home.join("projects"))
-        .iter()
-        .filter(|p| p.is_dir())
-        .flat_map(|p| entries(ctx, p))
-        .filter(|p| p.is_dir())
-        .flat_map(|p| agents(ctx, &p.join("subagents")))
-        .collect()
+
+fn discover_home_files(
+    ctx: &Context,
+    home: &Path,
+    subagents: bool,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let projects_dir = home.join("projects");
+    let read_projects = match fs::read_dir(&projects_dir) {
+        Ok(read) => read,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                ctx.diagnostic("store_unreadable", None, Some(&projects_dir), e.to_string());
+            }
+            return (Vec::new(), Vec::new());
+        }
+    };
+    let mut project_dirs = Vec::new();
+    for entry in read_projects {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                ctx.diagnostic("store_unreadable", None, Some(&projects_dir), e.to_string());
+                continue;
+            }
+        };
+        let path = entry.path();
+        if entry_is_dir(&entry, &path) {
+            project_dirs.push(path);
+        }
+    }
+    project_dirs.sort();
+    let mut top = Vec::new();
+    let mut sub = Vec::new();
+    for proj in project_dirs {
+        let read_proj = match fs::read_dir(&proj) {
+            Ok(read) => read,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    ctx.diagnostic("store_unreadable", None, Some(&proj), e.to_string());
+                }
+                continue;
+            }
+        };
+        let mut proj_top = Vec::new();
+        let mut proj_dirs = Vec::new();
+        for entry in read_proj {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    ctx.diagnostic("store_unreadable", None, Some(&proj), e.to_string());
+                    continue;
+                }
+            };
+            let name = entry.file_name();
+            let path = entry.path();
+            if Path::new(&name).extension().is_some_and(|e| e == "jsonl")
+                && entry_is_file(&entry, &path)
+            {
+                proj_top.push(path);
+            } else if subagents && entry_is_dir(&entry, &path) {
+                proj_dirs.push(path);
+            }
+        }
+        proj_top.sort();
+        top.extend(proj_top);
+        if subagents && !proj_dirs.is_empty() {
+            proj_dirs.sort();
+            for d in proj_dirs {
+                sub.extend(agents(ctx, &d.join("subagents")));
+            }
+        }
+    }
+    (top, sub)
 }
+
+fn top_files(ctx: &Context, home: &Path) -> Vec<PathBuf> {
+    discover_home_files(ctx, home, false).0
+}
+
 fn resolve_files(ctx: &Context, home: &Path) -> Vec<(PathBuf, bool)> {
-    top_files(ctx, home)
-        .into_iter()
+    let (top, sub) = discover_home_files(ctx, home, true);
+    top.into_iter()
         .map(|path| (path, false))
-        .chain(sub_files(ctx, home).into_iter().map(|path| (path, true)))
+        .chain(sub.into_iter().map(|path| (path, true)))
         .collect()
 }
 fn load_cache(ctx: &Context) -> Value {
@@ -257,6 +386,72 @@ fn extract(ctx: &Context, path: &Path) -> Value {
     }
     m
 }
+fn row_from_meta(path: &Path, home_tilde: &str, sub: bool, m: &Value) -> Option<Value> {
+    let key = path.to_string_lossy();
+    let mut row = json!({"harness":"claude","home":home_tilde,"id":path.file_stem().unwrap_or_default().to_string_lossy(),"parent":null,"kind":"main","cwd":m["cwd"],"branch":m["branch"],"title":m["title"],"first_prompt":m["first_prompt"],"started":m["started"],"updated":m["updated"],"model":m["model"],"entrypoint":m["entrypoint"],"path":key,"agent_type":null});
+    for field in [
+        "launch_surface",
+        "launch_subject",
+        "launch_launcher",
+        "launch_parent",
+    ] {
+        row[field] = m.get(field).cloned().unwrap_or(Value::Null);
+    }
+    if sub {
+        let root = path
+            .ancestors()
+            .find(|p| p.file_name().is_some_and(|n| n == "subagents"))?;
+        let workflow = path
+            .parent()
+            .filter(|p| *p != root)
+            .and_then(Path::file_name)
+            .map(|s| s.to_string_lossy().into_owned());
+        let info = fs::read(path.with_extension("meta.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .unwrap_or(Value::Null);
+        let name = s(&info, "name");
+        let desc = s(&info, "description");
+        let mut title = if !name.is_empty() {
+            name.to_owned()
+        } else if !desc.is_empty() {
+            desc.to_owned()
+        } else {
+            s(m, "title").into()
+        };
+        if !name.is_empty() && !desc.is_empty() {
+            title = format!("{name}: {desc}");
+        }
+        if let Some(w) = &workflow
+            && name.is_empty()
+            && desc.is_empty()
+        {
+            title = format!("{w}: {}", one_line(s(m, "first_prompt"), 90));
+        }
+        row["id"] = json!(
+            path.file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .strip_prefix("agent-")
+                .unwrap_or_default()
+        );
+        row["parent"] = json!(
+            root.parent()
+                .and_then(Path::file_name)
+                .unwrap_or_default()
+                .to_string_lossy()
+        );
+        row["kind"] = json!(if workflow.is_some() {
+            "workflow-agent"
+        } else {
+            "subagent"
+        });
+        row["title"] = json!(title);
+        row["agent_type"] = info["agentType"].clone();
+    }
+    Some(row)
+}
+
 fn meta(ctx: &Context, path: &Path, home: &Path, sub: bool, cache: &mut Value) -> Option<Value> {
     let st = match fs::metadata(path) {
         Ok(s) => s,
@@ -283,7 +478,6 @@ fn meta(ctx: &Context, path: &Path, home: &Path, sub: bool, cache: &mut Value) -
     {
         cached["meta"].clone()
     } else {
-        // Failed reads must be retried so a cache hit cannot hide incomplete metadata.
         let m = extract(ctx, path);
         if !ctx
             .diagnostics
@@ -297,68 +491,101 @@ fn meta(ctx: &Context, path: &Path, home: &Path, sub: bool, cache: &mut Value) -
         }
         m
     };
-    let mut row = json!({"harness":"claude","home":ctx.tilde(home),"id":path.file_stem().unwrap_or_default().to_string_lossy(),"parent":null,"kind":"main","cwd":m["cwd"],"branch":m["branch"],"title":m["title"],"first_prompt":m["first_prompt"],"started":m["started"],"updated":m["updated"],"model":m["model"],"entrypoint":m["entrypoint"],"path":key,"agent_type":null});
-    for key in [
-        "launch_surface",
-        "launch_subject",
-        "launch_launcher",
-        "launch_parent",
-    ] {
-        row[key] = m.get(key).cloned().unwrap_or(Value::Null);
-    }
-    if sub {
+    row_from_meta(path, &ctx.tilde(home), sub, &m)
+}
+
+pub(crate) struct SyncCandidate {
+    pub(crate) home_tilde: String,
+    pub(crate) path: PathBuf,
+    pub(crate) is_sub: bool,
+    pub(crate) raw_id: String,
+    pub(crate) meta: fs::Metadata,
+}
+
+fn candidate_identity(path: &Path, is_sub: bool) -> Option<(String, String)> {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    if is_sub {
         let root = path
             .ancestors()
             .find(|p| p.file_name().is_some_and(|n| n == "subagents"))?;
-        let workflow = path
+        let parent = root
             .parent()
-            .filter(|p| *p != root)
             .and_then(Path::file_name)
-            .map(|s| s.to_string_lossy().into_owned());
-        let info = fs::read(path.with_extension("meta.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .unwrap_or(Value::Null);
-        let name = s(&info, "name");
-        let desc = s(&info, "description");
-        let mut title = if !name.is_empty() {
-            name.to_owned()
-        } else if !desc.is_empty() {
-            desc.to_owned()
-        } else {
-            s(&m, "title").into()
-        };
-        if !name.is_empty() && !desc.is_empty() {
-            title = format!("{name}: {desc}");
-        }
-        if let Some(w) = &workflow
-            && name.is_empty()
-            && desc.is_empty()
-        {
-            title = format!("{w}: {}", one_line(s(&m, "first_prompt"), 90));
-        }
-        row["id"] = json!(
-            path.file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .strip_prefix("agent-")
-                .unwrap_or_default()
-        );
-        row["parent"] = json!(
-            root.parent()
-                .and_then(Path::file_name)
-                .unwrap_or_default()
-                .to_string_lossy()
-        );
-        row["kind"] = json!(if workflow.is_some() {
-            "workflow-agent"
-        } else {
-            "subagent"
-        });
-        row["title"] = json!(title);
-        row["agent_type"] = info["agentType"].clone();
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let id = stem.strip_prefix("agent-").unwrap_or_default().to_owned();
+        Some((parent, id))
+    } else {
+        Some((String::new(), stem.into_owned()))
     }
-    Some(row)
+}
+
+pub(crate) fn sync_candidates(ctx: &Context) -> Vec<SyncCandidate> {
+    let mut out: Vec<SyncCandidate> = Vec::new();
+    let mut seen: HashMap<(String, String), usize> = HashMap::new();
+    for home in Claude.homes(ctx) {
+        let home_tilde = ctx.tilde(&home);
+        let (top, sub) = discover_home_files(ctx, &home, true);
+        for (path, is_sub) in top
+            .into_iter()
+            .map(|p| (p, false))
+            .chain(sub.into_iter().map(|p| (p, true)))
+        {
+            let st = match fs::metadata(&path) {
+                Ok(s) => s,
+                Err(e) => {
+                    ctx.diagnostic(
+                        "store_unreadable",
+                        Some("claude"),
+                        Some(&path),
+                        e.to_string(),
+                    );
+                    continue;
+                }
+            };
+            if !st.is_file() {
+                continue;
+            }
+            let Some((parent, raw_id)) = candidate_identity(&path, is_sub) else {
+                continue;
+            };
+            let dedupe_key = (parent, raw_id.clone());
+            let cand = SyncCandidate {
+                home_tilde: home_tilde.clone(),
+                path,
+                is_sub,
+                raw_id,
+                meta: st,
+            };
+            if let Some(&i) = seen.get(&dedupe_key) {
+                let new_rank = (cand.meta.len(), cand.meta.modified().ok());
+                let old_rank = (out[i].meta.len(), out[i].meta.modified().ok());
+                if new_rank > old_rank {
+                    out[i] = cand;
+                }
+            } else {
+                seen.insert(dedupe_key, out.len());
+                out.push(cand);
+            }
+        }
+        ctx.cover("claude", Some(&home), "sessions", "read", None);
+    }
+    out
+}
+
+pub(crate) fn build_sync_row(ctx: &Context, cand: &SyncCandidate) -> Option<Session> {
+    let mut m = extract(ctx, &cand.path);
+    if !truth(&m["updated"]) {
+        m["updated"] = json!(
+            cand.meta
+                .modified()
+                .ok()
+                .map(DateTime::<Utc>::from)
+                .map(iso)
+        );
+    }
+    row_from_meta(&cand.path, &cand.home_tilde, cand.is_sub, &m)
 }
 fn dedupe(rows: Vec<Value>) -> Vec<Value> {
     let mut out: Vec<Value> = vec![];
@@ -447,16 +674,16 @@ impl StoreAdapter for Claude {
         let mut cache = load_cache(ctx);
         let mut rows = vec![];
         for home in self.homes(ctx) {
-            let mut files = top_files(ctx, &home);
-            if subagents {
-                files.extend(sub_files(ctx, &home));
-            }
-            for p in files {
+            let (top, sub) = discover_home_files(ctx, &home, subagents);
+            for (p, is_sub) in top
+                .into_iter()
+                .map(|p| (p, false))
+                .chain(sub.into_iter().map(|p| (p, true)))
+            {
                 if since.is_some_and(|cut| mtime(&p).is_none_or(|t| t < cut)) {
                     continue;
                 }
-                let sub = p.components().any(|c| c.as_os_str() == "subagents");
-                if let Some(r) = meta(ctx, &p, &home, sub, &mut cache) {
+                if let Some(r) = meta(ctx, &p, &home, is_sub, &mut cache) {
                     rows.push(r);
                 }
             }

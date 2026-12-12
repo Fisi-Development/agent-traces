@@ -15,6 +15,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
@@ -31,6 +32,9 @@ const TAIL: u64 = 4096;
 const BATCH_SESSIONS: usize = 256;
 const BATCH_EVENTS: i64 = 20_000;
 const RACY_WINDOW_NS: u128 = 2_000_000_000;
+const STAT_SKIP_INELIGIBLE: i64 = -1;
+const STAT_SKIP_UNVERIFIED: i64 = 0;
+const STAT_SKIP_ELIGIBLE: i64 = 1;
 
 pub fn path(ctx: &Context, override_path: Option<&Path>) -> PathBuf {
     override_path.map_or_else(
@@ -59,6 +63,15 @@ pub(crate) fn check_schema(con: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn has_source_stats_column(con: &Connection, name: &str) -> bool {
+    con.query_row(
+        "SELECT count(*) > 0 FROM pragma_table_info('source_stats') WHERE name=?",
+        [name],
+        |row| row.get(0),
+    )
+    .unwrap_or(false)
+}
+
 fn open_writer(path: &Path) -> Result<Connection> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -77,7 +90,18 @@ fn open_writer(path: &Path) -> Result<Connection> {
     }
     let mut con = Connection::open(path)?;
     con.busy_timeout(Duration::from_secs(5))?;
-    {
+    let tables: i64 = con.query_row(
+        "SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'",
+        [],
+        |row| row.get(0),
+    )?;
+    let initialized = if tables > 0 {
+        check_schema(&con)?;
+        has_source_stats_column(&con, "ctime_ns") && has_source_stats_column(&con, "stat_skip_ok")
+    } else {
+        false
+    };
+    if !initialized {
         let tx = con.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let tables: i64 = tx.query_row(
             "SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'",
@@ -87,18 +111,14 @@ fn open_writer(path: &Path) -> Result<Connection> {
         if tables == 0 {
             tx.execute_batch(include_str!("traces_schema.sql"))?;
             crate::sql_query::create_derived_views(&tx, None)?;
-            tx.execute("INSERT INTO meta VALUES ('schema_version',?),('store_id',lower(hex(randomblob(16))))", [SCHEMA_VERSION.to_string()])?;
+            tx.execute(
+                "INSERT INTO meta VALUES ('schema_version',?),('store_id',lower(hex(randomblob(16))))",
+                [SCHEMA_VERSION.to_string()],
+            )?;
         } else {
             check_schema(&tx)?;
         }
-        let has_ctime: bool = tx
-            .query_row(
-                "SELECT count(*) > 0 FROM pragma_table_info('source_stats') WHERE name='ctime_ns'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap_or(false);
-        if !has_ctime {
+        if !has_source_stats_column(&tx, "ctime_ns") {
             tx.execute_batch(
                 "DROP TABLE IF EXISTS source_stats;
                  CREATE TABLE source_stats(
@@ -114,14 +134,22 @@ fn open_writer(path: &Path) -> Result<Connection> {
                     full_ino INTEGER,
                     full_ctime_ns INTEGER,
                     full_tail_hash TEXT,
-                    max_step_index INTEGER
+                    max_step_index INTEGER,
+                    stat_skip_ok INTEGER NOT NULL DEFAULT 0
                 )",
+            )?;
+        } else if !has_source_stats_column(&tx, "stat_skip_ok") {
+            tx.execute_batch(
+                "ALTER TABLE source_stats ADD COLUMN stat_skip_ok INTEGER NOT NULL DEFAULT 0",
             )?;
         }
         tx.commit()?;
     }
     con.pragma_update(None, "foreign_keys", true)?;
-    con.pragma_update(None, "journal_mode", "WAL")?;
+    let journal_mode: String = con.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+    if !journal_mode.eq_ignore_ascii_case("wal") {
+        con.pragma_update(None, "journal_mode", "WAL")?;
+    }
     con.pragma_update(None, "cache_size", -65536)?;
     con.pragma_update(None, "temp_store", "MEMORY")?;
     con.pragma_update(None, "wal_autocheckpoint", 8192)?;
@@ -178,82 +206,119 @@ struct SourceStat {
     full_ctime_ns: Option<i64>,
     full_tail_hash: Option<String>,
     max_step_index: Option<i64>,
+    stat_skip_ok: i64,
+}
+
+fn source_key(host: &str, harness: &str, home: &str, raw_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(host.as_bytes());
+    hasher.update(b"|");
+    hasher.update(harness.as_bytes());
+    hasher.update(b"|");
+    hasher.update(home.as_bytes());
+    hasher.update(b"|");
+    hasher.update(raw_id.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+struct CachedSource {
+    session_id: String,
+    mark: Watermark,
+    stat: Option<SourceStat>,
+    owner_matches: bool,
+    owner_conflicts: bool,
+    session_host: Option<String>,
+    cwd: Option<String>,
+    branch: Option<String>,
 }
 
 struct SyncCache {
-    watermarks: HashMap<String, Watermark>,
-    session_hosts: HashMap<String, String>,
-    source_stats: HashMap<String, SourceStat>,
+    sources: HashMap<String, CachedSource>,
+    written_session_owners: HashMap<String, String>,
     repo_roots: HashMap<String, Option<String>>,
+    scope_cache: HashMap<String, HashMap<String, String>>,
     racy_cutoff_ns: i64,
+    has_scope_fields: bool,
 }
 
 impl SyncCache {
-    fn load(con: &Connection, host: &str) -> Result<Self> {
-        let mut watermarks = HashMap::new();
+    fn load(con: &Connection, host: &str, load_scope_fields: bool) -> Result<Self> {
+        let mut sources = HashMap::new();
+        let sql = if load_scope_fields {
+            "SELECT w.source_key,w.session_id,w.mode,w.byte_offset,w.tail_hash,w.source_version,
+                    w.next_seq,w.scope,w.started_at,w.input_tokens,w.output_tokens,
+                    s.size,s.mtime_ns,s.dev,s.ino,s.ctime_ns,s.full_size,s.full_mtime_ns,
+                    s.full_dev,s.full_ino,s.full_ctime_ns,s.full_tail_hash,s.max_step_index,
+                    s.stat_skip_ok,sh.source_key,sess.host,sess.cwd,sess.branch
+             FROM watermarks w
+             LEFT JOIN source_stats s ON s.source_key = w.source_key
+             LEFT JOIN session_hosts sh ON sh.session_id = w.session_id AND sh.host = w.host
+             LEFT JOIN sessions sess ON sess.session_id = w.session_id
+             WHERE w.host = ?"
+        } else {
+            "SELECT w.source_key,w.session_id,w.mode,w.byte_offset,w.tail_hash,w.source_version,
+                    w.next_seq,w.scope,w.started_at,w.input_tokens,w.output_tokens,
+                    s.size,s.mtime_ns,s.dev,s.ino,s.ctime_ns,s.full_size,s.full_mtime_ns,
+                    s.full_dev,s.full_ino,s.full_ctime_ns,s.full_tail_hash,s.max_step_index,
+                    s.stat_skip_ok,sh.source_key,NULL,NULL,NULL
+             FROM watermarks w
+             LEFT JOIN source_stats s ON s.source_key = w.source_key
+             LEFT JOIN session_hosts sh ON sh.session_id = w.session_id AND sh.host = w.host
+             WHERE w.host = ?"
+        };
         {
-            let mut stmt = con.prepare(
-                "SELECT source_key,mode,byte_offset,tail_hash,source_version,next_seq,scope,started_at,input_tokens,output_tokens FROM watermarks",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    Watermark {
-                        mode: row.get(1)?,
-                        offset: row.get::<_, i64>(2)?.max(0) as u64,
-                        tail: row.get(3)?,
-                        version: row.get(4)?,
-                        seq: row.get(5)?,
-                        scope: row.get(6)?,
-                        started_at: row.get(7)?,
-                        tokens: [row.get(8)?, row.get(9)?],
-                    },
-                ))
-            })?;
-            for entry in rows {
-                let (key, mark) = entry?;
-                watermarks.insert(key, mark);
-            }
-        }
-        let mut session_hosts = HashMap::new();
-        {
-            let mut stmt =
-                con.prepare("SELECT session_id,source_key FROM session_hosts WHERE host=?")?;
+            let mut stmt = con.prepare(sql)?;
             let rows = stmt.query_map([host], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
-            for entry in rows {
-                let (sid, key) = entry?;
-                session_hosts.insert(sid, key);
-            }
-        }
-        let mut source_stats = HashMap::new();
-        {
-            let mut stmt = con.prepare(
-                "SELECT source_key,size,mtime_ns,dev,ino,ctime_ns,full_size,full_mtime_ns,full_dev,full_ino,full_ctime_ns,full_tail_hash,max_step_index FROM source_stats",
-            )?;
-            let rows = stmt.query_map([], |row| {
+                let key: String = row.get(0)?;
+                let stat = match row.get::<_, Option<i64>>(11)? {
+                    Some(size) => Some(SourceStat {
+                        size,
+                        mtime_ns: row.get(12)?,
+                        dev: row.get(13)?,
+                        ino: row.get(14)?,
+                        ctime_ns: row.get(15)?,
+                        full_size: row.get(16)?,
+                        full_mtime_ns: row.get(17)?,
+                        full_dev: row.get(18)?,
+                        full_ino: row.get(19)?,
+                        full_ctime_ns: row.get(20)?,
+                        full_tail_hash: row.get(21)?,
+                        max_step_index: row.get(22)?,
+                        stat_skip_ok: row.get(23)?,
+                    }),
+                    None => None,
+                };
+                let sh_owner: Option<String> = row.get(24)?;
+                let owner_matches = sh_owner.as_deref() == Some(key.as_str());
+                let owner_conflicts = sh_owner
+                    .as_deref()
+                    .is_some_and(|owner| owner != key.as_str());
                 Ok((
-                    row.get::<_, String>(0)?,
-                    SourceStat {
-                        size: row.get(1)?,
-                        mtime_ns: row.get(2)?,
-                        dev: row.get(3)?,
-                        ino: row.get(4)?,
-                        ctime_ns: row.get(5)?,
-                        full_size: row.get(6)?,
-                        full_mtime_ns: row.get(7)?,
-                        full_dev: row.get(8)?,
-                        full_ino: row.get(9)?,
-                        full_ctime_ns: row.get(10)?,
-                        full_tail_hash: row.get(11)?,
-                        max_step_index: row.get(12)?,
+                    key,
+                    CachedSource {
+                        session_id: row.get(1)?,
+                        mark: Watermark {
+                            mode: row.get(2)?,
+                            offset: row.get::<_, i64>(3)?.max(0) as u64,
+                            tail: row.get(4)?,
+                            version: row.get(5)?,
+                            seq: row.get(6)?,
+                            scope: row.get(7)?,
+                            started_at: row.get(8)?,
+                            tokens: [row.get(9)?, row.get(10)?],
+                        },
+                        stat,
+                        owner_matches,
+                        owner_conflicts,
+                        session_host: row.get(25)?,
+                        cwd: row.get(26)?,
+                        branch: row.get(27)?,
                     },
                 ))
             })?;
             for entry in rows {
-                let (key, stat) = entry?;
-                source_stats.insert(key, stat);
+                let (key, cached) = entry?;
+                sources.insert(key, cached);
             }
         }
         let now_ns = SystemTime::now()
@@ -262,24 +327,189 @@ impl SyncCache {
             .as_nanos();
         let racy_cutoff_ns = now_ns.saturating_sub(RACY_WINDOW_NS).min(i64::MAX as u128) as i64;
         Ok(Self {
-            watermarks,
-            session_hosts,
-            source_stats,
+            sources,
+            written_session_owners: HashMap::new(),
             repo_roots: HashMap::new(),
+            scope_cache: HashMap::new(),
             racy_cutoff_ns,
+            has_scope_fields: load_scope_fields,
         })
     }
 
     fn repo_root(&mut self, cwd: &str) -> Option<String> {
+        Self::repo_root_map(&mut self.repo_roots, cwd)
+    }
+
+    fn repo_root_map(
+        repo_roots: &mut HashMap<String, Option<String>>,
+        cwd: &str,
+    ) -> Option<String> {
         if cwd.is_empty() {
             return None;
         }
-        if let Some(found) = self.repo_roots.get(cwd) {
+        if let Some(found) = repo_roots.get(cwd) {
             return found.clone();
         }
         let found = repo_root(cwd);
-        self.repo_roots.insert(cwd.to_owned(), found.clone());
+        repo_roots.insert(cwd.to_owned(), found.clone());
         found
+    }
+
+    fn owner_ok_strict(&self, key: &str, cached: &CachedSource) -> bool {
+        match self.written_session_owners.get(&cached.session_id) {
+            Some(owner) => owner == key,
+            None => cached.owner_matches,
+        }
+    }
+
+    fn owner_conflicts(&self, session_id: &str, key: &str, cached: &CachedSource) -> bool {
+        match self.written_session_owners.get(session_id) {
+            Some(owner) => owner != key,
+            None => session_id != cached.session_id || cached.owner_conflicts,
+        }
+    }
+
+    fn scope_matches_parts(
+        repo_roots: &mut HashMap<String, Option<String>>,
+        scope_cache: &mut HashMap<String, HashMap<String, String>>,
+        cached: &CachedSource,
+        host: &str,
+        config: &ScopeConfig,
+    ) -> bool {
+        if !config.explicit {
+            return cached.mark.scope == config.classify_fields("", "", "");
+        }
+        if cached.session_host.as_deref() != Some(host) {
+            return false;
+        }
+        let cwd = cached.cwd.as_deref().unwrap_or("");
+        let branch = cached.branch.as_deref().unwrap_or("");
+        if cwd.contains("[LORE-REDACTED:") || branch.contains("[LORE-REDACTED:") {
+            return false;
+        }
+        if let Some(scope) = scope_cache
+            .get(cwd)
+            .and_then(|by_branch| by_branch.get(branch))
+        {
+            return cached.mark.scope == scope.as_str();
+        }
+        let repo = Self::repo_root_map(repo_roots, cwd);
+        let computed = config
+            .classify_fields(repo.as_deref().unwrap_or(""), cwd, branch)
+            .to_owned();
+        let matched = cached.mark.scope == computed;
+        scope_cache
+            .entry(cwd.to_owned())
+            .or_default()
+            .insert(branch.to_owned(), computed);
+        matched
+    }
+
+    fn can_stat_skip_claude(
+        &mut self,
+        key: &str,
+        stamp: &FileStamp,
+        host: &str,
+        config: &ScopeConfig,
+    ) -> bool {
+        let Some(cached) = self.sources.get(key) else {
+            return false;
+        };
+        if cached.mark.mode != "jsonl"
+            || cached.mark.offset != stamp.size
+            || !revision_matches(&cached.mark.version, claude::PARSER_REVISION, "claude")
+            || !self.owner_ok_strict(key, cached)
+        {
+            return false;
+        }
+        let Some(stat) = cached.stat.as_ref() else {
+            return false;
+        };
+        if stat.stat_skip_ok != STAT_SKIP_ELIGIBLE
+            || !stamp_matches_clean(
+                stamp,
+                (stat.size, stat.mtime_ns, stat.dev, stat.ino, stat.ctime_ns),
+                self.racy_cutoff_ns,
+            )
+        {
+            return false;
+        }
+        Self::scope_matches_parts(
+            &mut self.repo_roots,
+            &mut self.scope_cache,
+            cached,
+            host,
+            config,
+        )
+    }
+
+    fn can_stat_skip_antigravity(
+        &mut self,
+        key: &str,
+        stamp: &FileStamp,
+        base_version: &str,
+        full_meta: Option<&fs::Metadata>,
+        host: &str,
+        config: &ScopeConfig,
+    ) -> bool {
+        let Some(cached) = self.sources.get(key) else {
+            return false;
+        };
+        let revision = if full_meta.is_some() { "expanded:" } else { "" };
+        if cached.mark.mode != "jsonl"
+            || cached.mark.offset != stamp.size
+            || !revision_matches(&cached.mark.version, revision, "antigravity")
+            || !version_matches(&cached.mark.version, revision, base_version, "antigravity")
+            || !self.owner_ok_strict(key, cached)
+        {
+            return false;
+        }
+        let Some(stat) = cached.stat.as_ref() else {
+            return false;
+        };
+        if stat.stat_skip_ok != STAT_SKIP_ELIGIBLE
+            || !stamp_matches_clean(
+                stamp,
+                (stat.size, stat.mtime_ns, stat.dev, stat.ino, stat.ctime_ns),
+                self.racy_cutoff_ns,
+            )
+        {
+            return false;
+        }
+        match full_meta {
+            Some(fm) => {
+                let fstamp = file_stamp(fm);
+                let (Some(fs), Some(fm_ns), Some(fd), Some(fi), Some(fc)) = (
+                    stat.full_size,
+                    stat.full_mtime_ns,
+                    stat.full_dev,
+                    stat.full_ino,
+                    stat.full_ctime_ns,
+                ) else {
+                    return false;
+                };
+                if !stamp_matches_clean(&fstamp, (fs, fm_ns, fd, fi, fc), self.racy_cutoff_ns)
+                    || !stat
+                        .full_tail_hash
+                        .as_deref()
+                        .is_some_and(|h| h.starts_with("f:"))
+                {
+                    return false;
+                }
+            }
+            None => {
+                if stat.full_size.is_some() {
+                    return false;
+                }
+            }
+        }
+        Self::scope_matches_parts(
+            &mut self.repo_roots,
+            &mut self.scope_cache,
+            cached,
+            host,
+            config,
+        )
     }
 }
 
@@ -356,7 +586,7 @@ fn session_host_con(con: &Connection, session_id: &str, host: &str) -> Result<Op
 fn source_stat_con(con: &Connection, key: &str) -> Result<Option<SourceStat>> {
     Ok(con
         .prepare_cached(
-            "SELECT size,mtime_ns,dev,ino,ctime_ns,full_size,full_mtime_ns,full_dev,full_ino,full_ctime_ns,full_tail_hash,max_step_index
+            "SELECT size,mtime_ns,dev,ino,ctime_ns,full_size,full_mtime_ns,full_dev,full_ino,full_ctime_ns,full_tail_hash,max_step_index,stat_skip_ok
              FROM source_stats WHERE source_key=?",
         )?
         .query_row([key], |row| {
@@ -373,6 +603,7 @@ fn source_stat_con(con: &Connection, key: &str) -> Result<Option<SourceStat>> {
                 full_ctime_ns: row.get(9)?,
                 full_tail_hash: row.get(10)?,
                 max_step_index: row.get(11)?,
+                stat_skip_ok: row.get(12)?,
             })
         })
         .optional()?)
@@ -380,8 +611,8 @@ fn source_stat_con(con: &Connection, key: &str) -> Result<Option<SourceStat>> {
 
 fn upsert_source_stat(con: &Connection, key: &str, stat: &SourceStat) -> Result<()> {
     con.prepare_cached(
-        "INSERT INTO source_stats(source_key,size,mtime_ns,dev,ino,ctime_ns,full_size,full_mtime_ns,full_dev,full_ino,full_ctime_ns,full_tail_hash,max_step_index)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+        "INSERT INTO source_stats(source_key,size,mtime_ns,dev,ino,ctime_ns,full_size,full_mtime_ns,full_dev,full_ino,full_ctime_ns,full_tail_hash,max_step_index,stat_skip_ok)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(source_key) DO UPDATE SET
            size=excluded.size,
            mtime_ns=excluded.mtime_ns,
@@ -394,7 +625,8 @@ fn upsert_source_stat(con: &Connection, key: &str, stat: &SourceStat) -> Result<
            full_ino=excluded.full_ino,
            full_ctime_ns=excluded.full_ctime_ns,
            full_tail_hash=excluded.full_tail_hash,
-           max_step_index=excluded.max_step_index",
+           max_step_index=excluded.max_step_index,
+           stat_skip_ok=excluded.stat_skip_ok",
     )?
     .execute(params![
         key,
@@ -410,6 +642,7 @@ fn upsert_source_stat(con: &Connection, key: &str, stat: &SourceStat) -> Result<
         stat.full_ctime_ns,
         stat.full_tail_hash,
         stat.max_step_index,
+        stat.stat_skip_ok,
     ])?;
     Ok(())
 }
@@ -1875,11 +2108,18 @@ struct PreparedSession {
     old: Option<Watermark>,
     file: Option<File>,
     stamp: FileStamp,
+    row_stamp: Option<FileStamp>,
     compressed_tail: String,
     window: Vec<u8>,
     append: bool,
     full_stat: Option<(FileStamp, Option<String>)>,
     prev_max_step: Option<i64>,
+}
+
+enum PrepareOutcome {
+    Skip,
+    Ready(Box<PreparedSession>),
+    SnapshotMismatch,
 }
 
 struct PendingStat {
@@ -1891,41 +2131,94 @@ struct PendingStat {
 
 enum FastDecision {
     Skip(Option<Box<PendingStat>>),
-    NeedsWrite,
+    NeedsWrite { force_full: bool },
 }
 
+fn scrubbed_scope_fields(row: &Session) -> (Option<String>, Option<String>) {
+    let mut metadata_copies = CopySet::default();
+    let mut metadata = row.clone();
+    omit_blobs(&mut metadata);
+    metadata_copies.collect_json(&metadata.to_string());
+    let fields = metadata_copies.matcher().value(&metadata);
+    (opt_s(&fields, "cwd"), opt_s(&fields, "branch"))
+}
+
+fn session_scope_fields_stale(
+    con: &Connection,
+    cache: &SyncCache,
+    cached: &CachedSource,
+    session_id: &str,
+    host: &str,
+    row: &Session,
+) -> Result<bool> {
+    let (session_host, db_cwd, db_branch) = if cache.has_scope_fields {
+        (
+            cached.session_host.clone(),
+            cached.cwd.clone(),
+            cached.branch.clone(),
+        )
+    } else {
+        let found: Option<(String, Option<String>, Option<String>)> = con
+            .prepare_cached("SELECT host,cwd,branch FROM sessions WHERE session_id=?")?
+            .query_row([session_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        match found {
+            Some((h, c, b)) => (Some(h), c, b),
+            None => (None, None, None),
+        }
+    };
+    let Some(sess_host) = session_host.as_deref() else {
+        return Ok(true);
+    };
+    if sess_host != host {
+        return Ok(false);
+    }
+    if db_cwd
+        .as_deref()
+        .is_some_and(|v| v.contains("[LORE-REDACTED:"))
+        || db_branch
+            .as_deref()
+            .is_some_and(|v| v.contains("[LORE-REDACTED:"))
+    {
+        return Ok(false);
+    }
+    let (want_cwd, want_branch) = scrubbed_scope_fields(row);
+    Ok(db_cwd != want_cwd || db_branch != want_branch)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn check_fast_skip(
     ctx: &Context,
+    con: &Connection,
     cache: &SyncCache,
     harness: &str,
     row: &Session,
     host: &str,
     scope: &str,
     full: bool,
+    had_diag: bool,
+    row_stamp: Option<FileStamp>,
 ) -> Result<FastDecision> {
     let raw_id = s(row, "id");
     if raw_id.is_empty() {
         return Ok(FastDecision::Skip(None));
     }
     if full {
-        return Ok(FastDecision::NeedsWrite);
+        return Ok(FastDecision::NeedsWrite { force_full: false });
     }
     let session_id = crate::scrub::scrub(raw_id);
-    let key = sha256_hex(format!("{host}|{harness}|{}|{raw_id}", s(row, "home")).as_bytes());
-    let Some(old_mark) = cache.watermarks.get(&key) else {
-        return Ok(FastDecision::NeedsWrite);
+    let key = source_key(host, harness, s(row, "home"), raw_id);
+    let Some(cached) = cache.sources.get(&key) else {
+        return Ok(FastDecision::NeedsWrite { force_full: false });
     };
-    if cache
-        .session_hosts
-        .get(&session_id)
-        .is_some_and(|owner| owner != &key)
-    {
-        return Ok(FastDecision::NeedsWrite);
+    let old_mark = &cached.mark;
+    if cache.owner_conflicts(&session_id, &key, cached) {
+        return Ok(FastDecision::NeedsWrite { force_full: false });
     }
-    let stat = cache.source_stats.get(&key);
+    let stat = cached.stat.as_ref();
     let source = ctx.expand(s(row, "path"));
-    let transcript = matches!(harness, "claude" | "codex" | "grok" | "antigravity")
-        .then(|| jsonl::locate(&source));
+    let located = matches!(harness, "claude" | "codex" | "grok" | "antigravity")
+        .then(|| jsonl::locate_with_metadata(&source));
     let mut stamp = FileStamp {
         size: 0,
         mtime_ns: 0,
@@ -1933,15 +2226,18 @@ fn check_fast_skip(
         ino: 0,
         ctime_ns: i64::MAX,
     };
-    let mode = if let Some(real) = &transcript {
-        match real.metadata() {
-            Ok(meta) if meta.is_file() => {
+    let mut transcript: Option<PathBuf> = None;
+    let mode = if let Some(found) = located {
+        match found {
+            Some((real, meta)) if meta.is_file() => {
                 stamp = file_stamp(&meta);
-                if jsonl::is_compressed(real) {
+                let mode = if jsonl::is_compressed(&real) {
                     "compressed"
                 } else {
                     "jsonl"
-                }
+                };
+                transcript = Some(real);
+                mode
             }
             _ => {
                 if harness == "codex" {
@@ -1973,13 +2269,13 @@ fn check_fast_skip(
         || !revision_matches(&old_mark.version, revision, harness)
         || !version_matches(&old_mark.version, revision, &base_version, harness)
     {
-        return Ok(FastDecision::NeedsWrite);
+        return Ok(FastDecision::NeedsWrite { force_full: false });
     }
     if mode == "sqlite" || mode == "metadata" {
         return Ok(if old_mark.tail.is_empty() {
             FastDecision::Skip(None)
         } else {
-            FastDecision::NeedsWrite
+            FastDecision::NeedsWrite { force_full: false }
         });
     }
     let stamp_size_i64 = i64::try_from(stamp.size)?;
@@ -1994,7 +2290,7 @@ fn check_fast_skip(
             return Ok(FastDecision::Skip(None));
         }
         if stamp_changed_at_same_size(&stamp, stat) || identity_changed(&stamp, stat) {
-            return Ok(FastDecision::NeedsWrite);
+            return Ok(FastDecision::NeedsWrite { force_full: false });
         }
         let compressed_tail = file_tail_hash(transcript.as_ref().unwrap(), stamp.size)?;
         if old_mark.tail == compressed_tail {
@@ -2011,6 +2307,7 @@ fn check_fast_skip(
                 full_ctime_ns: None,
                 full_tail_hash: None,
                 max_step_index: None,
+                stat_skip_ok: STAT_SKIP_UNVERIFIED,
             };
             let pending = (stat != Some(&new_stat)).then(|| {
                 Box::new(PendingStat {
@@ -2022,29 +2319,97 @@ fn check_fast_skip(
             });
             return Ok(FastDecision::Skip(pending));
         }
-        return Ok(FastDecision::NeedsWrite);
+        return Ok(FastDecision::NeedsWrite { force_full: false });
     }
     if old_mark.offset != stamp.size
         || stamp_changed_at_same_size(&stamp, stat)
         || identity_changed(&stamp, stat)
     {
-        return Ok(FastDecision::NeedsWrite);
+        return Ok(FastDecision::NeedsWrite { force_full: false });
     }
+    let stat_first = matches!(harness, "claude" | "antigravity");
+    if stat_first && row_stamp != Some(stamp) {
+        return Ok(FastDecision::NeedsWrite { force_full: false });
+    }
+    let diag_before = ctx.diagnostics.borrow().len();
     let full_state = if let Some(full_path) = &full_steps {
         check_full_steps(ctx, full_path, old_mark, stat, cache.racy_cutoff_ns)?
     } else {
         FullState::None
     };
-    if matches!(full_state, FullState::None | FullState::Unchanged { .. })
-        && stat.is_some_and(|s| {
-            stamp_matches_clean(
-                &stamp,
-                (s.size, s.mtime_ns, s.dev, s.ino, s.ctime_ns),
-                cache.racy_cutoff_ns,
-            )
-        })
+    if matches!(full_state, FullState::Replaced) {
+        return Ok(FastDecision::NeedsWrite { force_full: false });
+    }
+    if stat_first
+        && stat.is_none_or(|s| s.stat_skip_ok == STAT_SKIP_UNVERIFIED)
+        && session_scope_fields_stale(con, cache, cached, &session_id, host, row)?
     {
-        return Ok(FastDecision::Skip(None));
+        return Ok(FastDecision::NeedsWrite { force_full: true });
+    }
+    let any_diag = had_diag || ctx.diagnostics.borrow().len() > diag_before;
+    let desired_skip_ok = |current_stamp: &FileStamp, full_clean: bool| -> i64 {
+        if any_diag {
+            return match stat {
+                Some(s) if s.stat_skip_ok == STAT_SKIP_UNVERIFIED => STAT_SKIP_UNVERIFIED,
+                _ => STAT_SKIP_INELIGIBLE,
+            };
+        }
+        if stat.is_some_and(|s| s.stat_skip_ok == STAT_SKIP_INELIGIBLE) {
+            return STAT_SKIP_INELIGIBLE;
+        }
+        if stat_first && row_stamp == Some(*current_stamp) && full_clean {
+            STAT_SKIP_ELIGIBLE
+        } else {
+            STAT_SKIP_UNVERIFIED
+        }
+    };
+    if let Some(prev) = stat
+        && matches!(full_state, FullState::None | FullState::Unchanged { .. })
+        && stamp_matches_clean(
+            &stamp,
+            (prev.size, prev.mtime_ns, prev.dev, prev.ino, prev.ctime_ns),
+            cache.racy_cutoff_ns,
+        )
+    {
+        let new_stat = match full_state {
+            FullState::None => {
+                let mut next = prev.clone();
+                next.stat_skip_ok = desired_skip_ok(&stamp, true);
+                next
+            }
+            FullState::Unchanged {
+                stamp: fstamp,
+                tail_hash,
+                max_step,
+            } => {
+                let full_clean = tail_hash.as_deref().is_some_and(|h| h.starts_with("f:"));
+                SourceStat {
+                    size: prev.size,
+                    mtime_ns: prev.mtime_ns,
+                    dev: prev.dev,
+                    ino: prev.ino,
+                    ctime_ns: prev.ctime_ns,
+                    full_size: Some(i64::try_from(fstamp.size)?),
+                    full_mtime_ns: Some(fstamp.mtime_ns),
+                    full_dev: Some(fstamp.dev),
+                    full_ino: Some(fstamp.ino),
+                    full_ctime_ns: Some(fstamp.ctime_ns),
+                    full_tail_hash: tail_hash,
+                    max_step_index: max_step,
+                    stat_skip_ok: desired_skip_ok(&stamp, full_clean),
+                }
+            }
+            FullState::Appended(_) | FullState::Replaced => unreachable!(),
+        };
+        let pending = (prev != &new_stat).then(|| {
+            Box::new(PendingStat {
+                key,
+                expected_mark: old_mark.clone(),
+                expected_stat: Some(prev.clone()),
+                new_stat,
+            })
+        });
+        return Ok(FastDecision::Skip(pending));
     }
     let mut file = File::open(transcript.as_ref().unwrap())?;
     let meta = file.metadata()?;
@@ -2052,12 +2417,13 @@ fn check_fast_skip(
     if old_mark.offset != stamp.size
         || stamp_changed_at_same_size(&stamp, stat)
         || identity_changed(&stamp, stat)
+        || (stat_first && row_stamp != Some(stamp))
     {
-        return Ok(FastDecision::NeedsWrite);
+        return Ok(FastDecision::NeedsWrite { force_full: false });
     }
     let window = tail(&mut file, old_mark.offset)?;
     if sha256_hex(&window) != old_mark.tail {
-        return Ok(FastDecision::NeedsWrite);
+        return Ok(FastDecision::NeedsWrite { force_full: false });
     }
     let stamp_size_i64 = i64::try_from(stamp.size)?;
     match full_state {
@@ -2075,6 +2441,7 @@ fn check_fast_skip(
                 full_ctime_ns: None,
                 full_tail_hash: None,
                 max_step_index: stat.and_then(|s| s.max_step_index),
+                stat_skip_ok: desired_skip_ok(&stamp, true),
             };
             let pending = (stat != Some(&new_stat)).then(|| {
                 Box::new(PendingStat {
@@ -2091,6 +2458,7 @@ fn check_fast_skip(
             tail_hash,
             max_step,
         } => {
+            let full_clean = tail_hash.as_deref().is_some_and(|h| h.starts_with("f:"));
             let new_stat = SourceStat {
                 size: stamp_size_i64,
                 mtime_ns: stamp.mtime_ns,
@@ -2104,6 +2472,7 @@ fn check_fast_skip(
                 full_ctime_ns: Some(fstamp.ctime_ns),
                 full_tail_hash: tail_hash,
                 max_step_index: max_step,
+                stat_skip_ok: desired_skip_ok(&stamp, full_clean),
             };
             let pending = (stat != Some(&new_stat)).then(|| {
                 Box::new(PendingStat {
@@ -2116,10 +2485,11 @@ fn check_fast_skip(
             Ok(FastDecision::Skip(pending))
         }
         FullState::Appended(_) => Ok(FastDecision::Skip(None)),
-        FullState::Replaced => Ok(FastDecision::NeedsWrite),
+        FullState::Replaced => Ok(FastDecision::NeedsWrite { force_full: false }),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_locked(
     target: &BatchTarget<'_>,
     tx: &Connection,
@@ -2127,23 +2497,24 @@ fn prepare_locked(
     scope: &str,
     racy_cutoff_ns: i64,
     force_full: bool,
-) -> Result<Option<PreparedSession>> {
+    expected_row_stamp: Option<Option<FileStamp>>,
+) -> Result<PrepareOutcome> {
     let ctx = target.ctx;
     let harness = target.adapter.name();
     let host = target.host;
     let full = target.full || force_full;
     let raw_id = s(row, "id");
     if raw_id.is_empty() {
-        return Ok(None);
+        return Ok(PrepareOutcome::Skip);
     }
     let session_id = crate::scrub::scrub(raw_id);
-    let key = sha256_hex(format!("{host}|{harness}|{}|{raw_id}", s(row, "home")).as_bytes());
+    let key = source_key(host, harness, s(row, "home"), raw_id);
     let old = watermark_con(tx, &key)?;
     let stat = source_stat_con(tx, &key)?;
     let previous = session_host_con(tx, &session_id, host)?;
     let source = ctx.expand(s(row, "path"));
-    let transcript = matches!(harness, "claude" | "codex" | "grok" | "antigravity")
-        .then(|| jsonl::locate(&source));
+    let located = matches!(harness, "claude" | "codex" | "grok" | "antigravity")
+        .then(|| jsonl::locate_with_metadata(&source));
     let mut stamp = FileStamp {
         size: 0,
         mtime_ns: 0,
@@ -2151,15 +2522,18 @@ fn prepare_locked(
         ino: 0,
         ctime_ns: i64::MAX,
     };
-    let mode = if let Some(real) = &transcript {
-        match real.metadata() {
-            Ok(meta) if meta.is_file() => {
+    let mut transcript: Option<PathBuf> = None;
+    let mode = if let Some(found) = located {
+        match found {
+            Some((real, meta)) if meta.is_file() => {
                 stamp = file_stamp(&meta);
-                if jsonl::is_compressed(real) {
+                let mode = if jsonl::is_compressed(&real) {
                     "compressed"
                 } else {
                     "jsonl"
-                }
+                };
+                transcript = Some(real);
+                mode
             }
             _ => {
                 if harness == "codex" {
@@ -2172,9 +2546,16 @@ fn prepare_locked(
     } else {
         "sqlite"
     };
-    if mode == "metadata" && old.as_ref().is_some_and(|mark| mark.mode != "metadata") {
-        return Ok(None);
+    if mode == "jsonl"
+        && let Some(expected) = expected_row_stamp
+        && expected != Some(stamp)
+    {
+        return Ok(PrepareOutcome::SnapshotMismatch);
     }
+    if mode == "metadata" && old.as_ref().is_some_and(|mark| mark.mode != "metadata") {
+        return Ok(PrepareOutcome::Skip);
+    }
+    let row_stamp = expected_row_stamp.flatten();
     let full_steps = (harness == "antigravity")
         .then(|| antigravity::full_transcript(&source))
         .flatten();
@@ -2203,16 +2584,16 @@ fn prepare_locked(
         let same_version = version_matches(&old_mark.version, revision, &base_version, harness);
         if mode == "sqlite" || mode == "metadata" {
             if same_version && old_mark.tail.is_empty() {
-                return Ok(None);
+                return Ok(PrepareOutcome::Skip);
             }
         } else if mode == "compressed" {
             let compressed_tail = file_tail_hash(transcript.as_ref().unwrap(), stamp.size)?;
             let mutated_in_place = stamp_changed_at_same_size(&stamp, stat.as_ref())
                 || identity_changed(&stamp, stat.as_ref());
             if same_version && !mutated_in_place && old_mark.tail == compressed_tail {
-                return Ok(None);
+                return Ok(PrepareOutcome::Skip);
             }
-            return Ok(Some(PreparedSession {
+            return Ok(PrepareOutcome::Ready(Box::new(PreparedSession {
                 session_id,
                 key,
                 mode,
@@ -2225,12 +2606,13 @@ fn prepare_locked(
                 old,
                 file: None,
                 stamp,
+                row_stamp,
                 compressed_tail,
                 window: Vec::new(),
                 append: false,
                 full_stat: None,
                 prev_max_step: None,
-            }));
+            })));
         } else if mode == "jsonl" {
             let full_state = if let Some(full_path) = &full_steps {
                 check_full_steps(ctx, full_path, old_mark, stat.as_ref(), racy_cutoff_ns)?
@@ -2239,6 +2621,11 @@ fn prepare_locked(
             };
             let mut file = File::open(transcript.as_ref().unwrap())?;
             stamp = file_stamp(&file.metadata()?);
+            if let Some(expected) = expected_row_stamp
+                && expected != Some(stamp)
+            {
+                return Ok(PrepareOutcome::SnapshotMismatch);
+            }
             let mutated_in_place = stamp_changed_at_same_size(&stamp, stat.as_ref())
                 || identity_changed(&stamp, stat.as_ref());
             let mut window = Vec::new();
@@ -2255,7 +2642,7 @@ fn prepare_locked(
                     FullState::None | FullState::Unchanged { .. } | FullState::Appended(_)
                 )
             {
-                return Ok(None);
+                return Ok(PrepareOutcome::Skip);
             }
             let (append, full_tail, full_stat, prev_max_step) = match full_state {
                 FullState::None => (
@@ -2277,7 +2664,7 @@ fn prepare_locked(
                 ),
                 FullState::Appended(_) | FullState::Replaced => (false, None, None, None),
             };
-            return Ok(Some(PreparedSession {
+            return Ok(PrepareOutcome::Ready(Box::new(PreparedSession {
                 session_id,
                 key,
                 mode,
@@ -2290,12 +2677,13 @@ fn prepare_locked(
                 old,
                 file: Some(file),
                 stamp,
+                row_stamp,
                 compressed_tail: String::new(),
                 window,
                 append,
                 full_stat,
                 prev_max_step,
-            }));
+            })));
         }
     }
 
@@ -2304,13 +2692,18 @@ fn prepare_locked(
     if mode == "jsonl" {
         let f = File::open(transcript.as_ref().unwrap())?;
         stamp = file_stamp(&f.metadata()?);
+        if let Some(expected) = expected_row_stamp
+            && expected != Some(stamp)
+        {
+            return Ok(PrepareOutcome::SnapshotMismatch);
+        }
         file = Some(f);
     } else if mode == "compressed" {
         let mut f = File::open(transcript.as_ref().unwrap())?;
         stamp = file_stamp(&f.metadata()?);
         compressed_tail = sha256_hex(&tail(&mut f, stamp.size)?);
     }
-    Ok(Some(PreparedSession {
+    Ok(PrepareOutcome::Ready(Box::new(PreparedSession {
         session_id,
         key,
         mode,
@@ -2323,12 +2716,13 @@ fn prepare_locked(
         old,
         file,
         stamp,
+        row_stamp,
         compressed_tail,
         window: Vec::new(),
         append: false,
         full_stat: None,
         prev_max_step: None,
-    }))
+    })))
 }
 
 struct WrittenSession {
@@ -2336,18 +2730,24 @@ struct WrittenSession {
     session_id: String,
     watermark: Watermark,
     stat: Option<SourceStat>,
+    canonical_host: String,
+    cwd: Option<String>,
+    branch: Option<String>,
     events_written: i64,
 }
 
 fn write_session(
-    ctx: &Context,
+    target: &BatchTarget<'_>,
     tx: &Connection,
-    adapter: &dyn StoreAdapter,
     row: &Session,
-    host: &str,
     scope: &str,
     prep: PreparedSession,
+    prior_diag: bool,
 ) -> Result<Option<WrittenSession>> {
+    let ctx = target.ctx;
+    let adapter = target.adapter;
+    let host = target.host;
+    let diag_before = ctx.diagnostics.borrow().len();
     let harness = adapter.name();
     let PreparedSession {
         session_id,
@@ -2362,6 +2762,7 @@ fn write_session(
         old,
         file,
         stamp,
+        row_stamp,
         compressed_tail,
         mut window,
         append,
@@ -2423,6 +2824,7 @@ fn write_session(
     };
     let mut max_step_index = if append { prev_max_step } else { None };
     let mut streamed_full_stat = None;
+    let mut end_stamp: Option<FileStamp> = None;
     if let Some(mut file) = file {
         if append {
             mark.offset = old.as_ref().unwrap().offset;
@@ -2435,10 +2837,11 @@ fn write_session(
         } else {
             None
         };
+        let limit = stamp.size.saturating_sub(mark.offset);
         let Some(streamed) = stream_lines(
             ctx,
             &mut writer,
-            Box::new(BufReader::with_capacity(128 * 1024, file)),
+            Box::new(BufReader::with_capacity(128 * 1024, file.take(limit))),
             FullExpand {
                 path: full_steps.as_deref(),
                 tail: full_tail.as_ref(),
@@ -2452,6 +2855,10 @@ fn write_session(
         else {
             return Ok(None);
         };
+        end_stamp = transcript
+            .as_deref()
+            .and_then(|p| fs::metadata(p).ok())
+            .map(|m| file_stamp(&m));
         mark = streamed.mark;
         max_step_index = streamed.max_step_index;
         streamed_full_stat = streamed.full_stat;
@@ -2507,6 +2914,8 @@ fn write_session(
         ORDER BY last_ts DESC,host LIMIT 1",
         )?
         .query_row([&session_id], |r| r.get(0))?;
+    let written_cwd = opt_s(&fields, "cwd");
+    let written_branch = opt_s(&fields, "branch");
     if canonical_host == host {
         let alias = if harness == "t3" {
             Some(session_id.clone())
@@ -2524,9 +2933,9 @@ fn write_session(
             scope,
             host,
             harness,
-            opt_s(&fields, "cwd"),
+            written_cwd,
             opt_s(&fields, "repo"),
-            opt_s(&fields, "branch"),
+            written_branch,
             title,
             alias,
             parent,
@@ -2584,6 +2993,7 @@ fn write_session(
         mark.tokens[0],
         mark.tokens[1]
     ])?;
+    let had_any_diag = prior_diag || ctx.diagnostics.borrow().len() > diag_before;
     let stat = if matches!(mode, "jsonl" | "compressed") {
         let resolved_full = full_stat.or(streamed_full_stat);
         let (full_size, full_mtime_ns, full_dev, full_ino, full_ctime_ns, full_tail_hash) =
@@ -2609,6 +3019,22 @@ fn write_session(
             } else {
                 (None, None, None, None, None, None)
             };
+        let snapshot_matched = matches!(harness, "claude" | "antigravity")
+            && mode == "jsonl"
+            && row_stamp == Some(stamp)
+            && end_stamp == Some(stamp)
+            && mark.offset == stamp.size;
+        let full_clean = full_steps.is_none()
+            || full_tail_hash
+                .as_deref()
+                .is_some_and(|h| h.starts_with("f:"));
+        let stat_skip_ok = if had_any_diag {
+            STAT_SKIP_INELIGIBLE
+        } else if snapshot_matched && full_clean {
+            STAT_SKIP_ELIGIBLE
+        } else {
+            STAT_SKIP_UNVERIFIED
+        };
         let s = SourceStat {
             size: i64::try_from(stamp.size)?,
             mtime_ns: stamp.mtime_ns,
@@ -2622,6 +3048,7 @@ fn write_session(
             full_ctime_ns,
             full_tail_hash,
             max_step_index,
+            stat_skip_ok,
         };
         upsert_source_stat(tx, &key, &s)?;
         Some(s)
@@ -2659,11 +3086,19 @@ fn write_session(
     ])?;
     let events_written = (writer.seq - seq).max(0);
     drop(writer);
+    let (cached_cwd, cached_branch) = if canonical_host == host {
+        (written_cwd, written_branch)
+    } else {
+        (None, None)
+    };
     Ok(Some(WrittenSession {
         key,
         session_id,
         watermark: mark,
         stat,
+        canonical_host,
+        cwd: cached_cwd,
+        branch: cached_branch,
         events_written,
     }))
 }
@@ -2829,60 +3264,102 @@ struct BatchTarget<'a> {
     full: bool,
 }
 
-fn flush_batch(
+struct BatchItem<'a> {
+    idx: usize,
+    scope: &'a str,
+    prior_diag: bool,
+    row_stamp: Option<FileStamp>,
+    force_full: bool,
+}
+
+type RefreshRow<'a, 'c> =
+    &'a mut dyn FnMut(usize, &mut SyncCache) -> Option<(Session, &'c str, Option<FileStamp>, bool)>;
+
+fn flush_batch<'c>(
     target: &BatchTarget<'_>,
     con: &mut Connection,
     cache: &mut SyncCache,
-    batch: &mut Vec<(usize, &str)>,
+    batch: &mut Vec<BatchItem<'c>>,
     counts: &mut (usize, usize),
+    mut refresh: Option<RefreshRow<'_, 'c>>,
 ) -> Result<()> {
     if batch.is_empty() {
         return Ok(());
     }
+    let check_snapshot = matches!(target.adapter.name(), "claude" | "antigravity");
     let mut tx = con.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut tx_events = 0i64;
-    for (idx, scope) in batch.drain(..) {
-        let row = &target.rows[idx];
-        let mut force_full = false;
+    for item in batch.drain(..) {
+        let mut row: Cow<'_, Session> = Cow::Borrowed(&target.rows[item.idx]);
+        let mut scope = item.scope;
+        let mut prior_diag = item.prior_diag;
+        let mut row_stamp = item.row_stamp;
+        let mut force_full = item.force_full;
+        let mut refreshes = 0u8;
         loop {
             let diag_ckpt = target.ctx.diagnostic_checkpoint();
             let sp = tx.savepoint()?;
-            let prep =
-                match prepare_locked(target, &sp, row, scope, cache.racy_cutoff_ns, force_full) {
-                    Ok(Some(prep)) => prep,
-                    Ok(None) => {
-                        sp.commit()?;
-                        break;
-                    }
-                    Err(error) => {
-                        drop(sp);
-                        if is_fatal_sqlite_error(&error) {
-                            return Err(error).context("write normalized session");
-                        }
-                        counts.1 += 1;
-                        break;
-                    }
-                };
-            match write_session(
-                target.ctx,
+            let expected_stamp = check_snapshot.then_some(row_stamp);
+            let prep = match prepare_locked(
+                target,
                 &sp,
-                target.adapter,
-                row,
-                target.host,
+                row.as_ref(),
                 scope,
-                prep,
+                cache.racy_cutoff_ns,
+                force_full,
+                expected_stamp,
             ) {
+                Ok(PrepareOutcome::Ready(prep)) => *prep,
+                Ok(PrepareOutcome::Skip) => {
+                    sp.commit()?;
+                    break;
+                }
+                Ok(PrepareOutcome::SnapshotMismatch) => {
+                    drop(sp);
+                    target.ctx.restore_diagnostics(diag_ckpt);
+                    if refreshes < 2
+                        && let Some(refresh_fn) = refresh.as_deref_mut()
+                        && let Some((new_row, new_scope, new_stamp, new_diag)) =
+                            refresh_fn(item.idx, cache)
+                    {
+                        refreshes += 1;
+                        row = Cow::Owned(new_row);
+                        scope = new_scope;
+                        row_stamp = new_stamp;
+                        prior_diag = new_diag;
+                        continue;
+                    }
+                    counts.1 += 1;
+                    break;
+                }
+                Err(error) => {
+                    drop(sp);
+                    if is_fatal_sqlite_error(&error) {
+                        return Err(error).context("write normalized session");
+                    }
+                    counts.1 += 1;
+                    break;
+                }
+            };
+            match write_session(target, &sp, row.as_ref(), scope, prep, prior_diag) {
                 Ok(Some(written)) => {
                     sp.commit()?;
                     cache
-                        .watermarks
-                        .insert(written.key.clone(), written.watermark);
-                    cache
-                        .session_hosts
-                        .insert(written.session_id, written.key.clone());
-                    if let Some(s) = written.stat {
-                        cache.source_stats.insert(written.key, s);
-                    }
+                        .written_session_owners
+                        .insert(written.session_id.clone(), written.key.clone());
+                    cache.sources.insert(
+                        written.key,
+                        CachedSource {
+                            session_id: written.session_id,
+                            mark: written.watermark,
+                            stat: written.stat,
+                            owner_matches: true,
+                            owner_conflicts: false,
+                            session_host: Some(written.canonical_host),
+                            cwd: written.cwd,
+                            branch: written.branch,
+                        },
+                    );
                     counts.0 += 1;
                     tx_events += written.events_written;
                     if tx_events >= BATCH_EVENTS {
@@ -2916,6 +3393,284 @@ fn flush_batch(
     Ok(())
 }
 
+fn extract_claude_row<'c>(
+    ctx: &Context,
+    cand: &claude::SyncCandidate,
+    cache: &mut SyncCache,
+    config: &'c ScopeConfig,
+) -> Option<(Session, &'c str, Option<FileStamp>, bool)> {
+    let pre = fs::metadata(&cand.path).ok().map(|m| file_stamp(&m));
+    let diag_before = ctx.diagnostics.borrow().len();
+    let mut row = claude::build_sync_row(ctx, cand)?;
+    let had_diag = ctx.diagnostics.borrow().len() > diag_before;
+    let post = fs::metadata(&cand.path).ok().map(|m| file_stamp(&m));
+    let row_stamp = match (pre, post) {
+        (Some(a), Some(b)) if a == b => Some(a),
+        _ => None,
+    };
+    if row["repo"].is_null() {
+        row["repo"] = json!(cache.repo_root(s(&row, "cwd")));
+    }
+    let scope = config.classify(&row);
+    Some((row, scope, row_stamp, had_diag))
+}
+
+fn extract_antigravity_row<'c>(
+    ctx: &Context,
+    ag_meta: &mut antigravity::SyncMetaCache,
+    cand: &antigravity::SyncCandidate,
+    cache: &mut SyncCache,
+    config: &'c ScopeConfig,
+) -> (Session, &'c str, Option<FileStamp>, bool) {
+    let pre = fs::metadata(&cand.path).ok().map(|m| file_stamp(&m));
+    let diag_before = ctx.diagnostics.borrow().len();
+    let mut row = ag_meta.build_row(ctx, cand);
+    let had_diag = ctx.diagnostics.borrow().len() > diag_before;
+    let post = fs::metadata(&cand.path).ok().map(|m| file_stamp(&m));
+    let row_stamp = match (pre, post) {
+        (Some(a), Some(b)) if a == b => Some(a),
+        _ => None,
+    };
+    if row["repo"].is_null() {
+        row["repo"] = json!(cache.repo_root(s(&row, "cwd")));
+    }
+    let scope = config.classify(&row);
+    (row, scope, row_stamp, had_diag)
+}
+
+fn record_pending_stat(
+    cache: &mut SyncCache,
+    pending_stats: &mut Vec<PendingStat>,
+    pending: PendingStat,
+) {
+    if let Some(entry) = cache.sources.get_mut(&pending.key) {
+        entry.stat = Some(pending.new_stat.clone());
+    }
+    pending_stats.push(pending);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_claude(
+    ctx: &Context,
+    adapter: &dyn StoreAdapter,
+    con: &mut Connection,
+    cache: &mut SyncCache,
+    config: &ScopeConfig,
+    machine: &str,
+    full: bool,
+    pending_stats: &mut Vec<PendingStat>,
+    scanned: &mut usize,
+    counts: &mut (usize, usize),
+) -> Result<HashSet<String>> {
+    let candidates = claude::sync_candidates(ctx);
+    let mut seen = HashSet::with_capacity(candidates.len());
+    let mut slow_rows: Vec<Session> = Vec::new();
+    let mut slow_cands: Vec<claude::SyncCandidate> = Vec::new();
+    let mut batch: Vec<BatchItem<'_>> = Vec::new();
+    for cand in candidates {
+        if !seen.insert(cand.raw_id.clone()) {
+            continue;
+        }
+        *scanned += 1;
+        if cand.raw_id.is_empty() {
+            continue;
+        }
+        if !full {
+            let stamp = file_stamp(&cand.meta);
+            let key = source_key(machine, "claude", &cand.home_tilde, &cand.raw_id);
+            if cache.can_stat_skip_claude(&key, &stamp, machine, config) {
+                continue;
+            }
+        }
+        let Some((row, scope, row_stamp, had_diag)) = extract_claude_row(ctx, &cand, cache, config)
+        else {
+            continue;
+        };
+        match check_fast_skip(
+            ctx, con, cache, "claude", &row, machine, scope, full, had_diag, row_stamp,
+        ) {
+            Ok(FastDecision::Skip(stat)) => {
+                if let Some(pending) = stat {
+                    record_pending_stat(cache, pending_stats, *pending);
+                }
+            }
+            Ok(FastDecision::NeedsWrite { force_full }) => {
+                let idx = slow_rows.len();
+                slow_rows.push(row);
+                slow_cands.push(cand);
+                batch.push(BatchItem {
+                    idx,
+                    scope,
+                    prior_diag: had_diag,
+                    row_stamp,
+                    force_full,
+                });
+                if batch.len() >= BATCH_SESSIONS {
+                    let target = BatchTarget {
+                        ctx,
+                        adapter,
+                        rows: &slow_rows,
+                        host: machine,
+                        full,
+                    };
+                    let mut refresh = |i: usize, c: &mut SyncCache| {
+                        extract_claude_row(ctx, &slow_cands[i], c, config)
+                    };
+                    flush_batch(&target, con, cache, &mut batch, counts, Some(&mut refresh))?;
+                    slow_rows.clear();
+                    slow_cands.clear();
+                }
+            }
+            Err(error) => {
+                if is_fatal_sqlite_error(&error) {
+                    return Err(error).context("write normalized session");
+                }
+                counts.1 += 1;
+            }
+        }
+    }
+    let target = BatchTarget {
+        ctx,
+        adapter,
+        rows: &slow_rows,
+        host: machine,
+        full,
+    };
+    let mut refresh =
+        |i: usize, c: &mut SyncCache| extract_claude_row(ctx, &slow_cands[i], c, config);
+    flush_batch(&target, con, cache, &mut batch, counts, Some(&mut refresh))?;
+    Ok(seen)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_antigravity(
+    ctx: &Context,
+    adapter: &dyn StoreAdapter,
+    con: &mut Connection,
+    cache: &mut SyncCache,
+    config: &ScopeConfig,
+    machine: &str,
+    full: bool,
+    pending_stats: &mut Vec<PendingStat>,
+    scanned: &mut usize,
+    counts: &mut (usize, usize),
+) -> Result<HashSet<String>> {
+    let candidates = antigravity::sync_candidates(ctx);
+    let mut seen = HashSet::with_capacity(candidates.len());
+    let mut ag_meta = antigravity::SyncMetaCache::default();
+    let mut slow_rows: Vec<Session> = Vec::new();
+    let mut slow_cands: Vec<antigravity::SyncCandidate> = Vec::new();
+    let mut batch: Vec<BatchItem<'_>> = Vec::new();
+    for cand in candidates {
+        if !seen.insert(cand.conv_id.clone()) {
+            continue;
+        }
+        *scanned += 1;
+        if !full
+            && cand.summary.is_none()
+            && let Ok(modified) = cand.meta.modified()
+        {
+            let stamp = file_stamp(&cand.meta);
+            let key = source_key(machine, "antigravity", &cand.home_tilde, &cand.conv_id);
+            let mt = iso(chrono::DateTime::<chrono::Utc>::from(modified));
+            let base_version = sha256_hex(
+                json!([mt, Value::Null, Value::Null, Value::Null])
+                    .to_string()
+                    .as_bytes(),
+            );
+            let full_meta = antigravity::full_transcript_meta(&cand.path);
+            if cache.can_stat_skip_antigravity(
+                &key,
+                &stamp,
+                &base_version,
+                full_meta.as_ref(),
+                machine,
+                config,
+            ) {
+                continue;
+            }
+        }
+        let (row, scope, row_stamp, had_diag) =
+            extract_antigravity_row(ctx, &mut ag_meta, &cand, cache, config);
+        match check_fast_skip(
+            ctx,
+            con,
+            cache,
+            "antigravity",
+            &row,
+            machine,
+            scope,
+            full,
+            had_diag,
+            row_stamp,
+        ) {
+            Ok(FastDecision::Skip(stat)) => {
+                if let Some(pending) = stat {
+                    record_pending_stat(cache, pending_stats, *pending);
+                }
+            }
+            Ok(FastDecision::NeedsWrite { force_full }) => {
+                let idx = slow_rows.len();
+                slow_rows.push(row);
+                slow_cands.push(cand);
+                batch.push(BatchItem {
+                    idx,
+                    scope,
+                    prior_diag: had_diag,
+                    row_stamp,
+                    force_full,
+                });
+                if batch.len() >= BATCH_SESSIONS {
+                    let target = BatchTarget {
+                        ctx,
+                        adapter,
+                        rows: &slow_rows,
+                        host: machine,
+                        full,
+                    };
+                    let mut refresh = |i: usize, c: &mut SyncCache| {
+                        Some(extract_antigravity_row(
+                            ctx,
+                            &mut ag_meta,
+                            &slow_cands[i],
+                            c,
+                            config,
+                        ))
+                    };
+                    flush_batch(&target, con, cache, &mut batch, counts, Some(&mut refresh))?;
+                    slow_rows.clear();
+                    slow_cands.clear();
+                }
+            }
+            Err(error) => {
+                if is_fatal_sqlite_error(&error) {
+                    return Err(error).context("write normalized session");
+                }
+                counts.1 += 1;
+            }
+        }
+    }
+    let target = BatchTarget {
+        ctx,
+        adapter,
+        rows: &slow_rows,
+        host: machine,
+        full,
+    };
+    let mut refresh = |i: usize, c: &mut SyncCache| {
+        Some(extract_antigravity_row(
+            ctx,
+            &mut ag_meta,
+            &slow_cands[i],
+            c,
+            config,
+        ))
+    };
+    flush_batch(&target, con, cache, &mut batch, counts, Some(&mut refresh))?;
+    ag_meta.finish(ctx);
+    Ok(seen)
+}
+
 pub fn sync(ctx: &Context, db: Option<&Path>, config: Option<&Path>, full: bool) -> Result<Value> {
     let config = ScopeConfig::load(ctx, config)?;
     let db = path(ctx, db);
@@ -2940,7 +3695,7 @@ pub fn sync(ctx: &Context, db: Option<&Path>, config: Option<&Path>, full: bool)
     }
     let mut con = open_writer(&db)?;
     let machine = host(ctx);
-    let mut cache = SyncCache::load(&con, &machine)?;
+    let mut cache = SyncCache::load(&con, &machine, config.explicit)?;
     let mut pending_stats: Vec<PendingStat> = Vec::new();
     let mut scanned = 0;
     let mut changed = 0;
@@ -2949,78 +3704,119 @@ pub fn sync(ctx: &Context, db: Option<&Path>, config: Option<&Path>, full: bool)
     for adapter in core::adapters() {
         let harness = adapter.name();
         let diagnostics_start = ctx.diagnostics.borrow().len();
-        let rows = if harness == "t3" {
-            T3::normalized_sessions(ctx)
-        } else {
-            adapter.sessions(ctx, None, true)
-        };
-        let Ok(mut rows) = rows else {
-            coverage.insert(
-                harness,
-                json!({"status":"unreadable","sessions":0,"failed":1}),
-            );
-            continue;
-        };
-        let mut seen = HashSet::new();
         let mut counts = (changed, 0usize);
-        let mut batch: Vec<(usize, &str)> = Vec::new();
-        for idx in 0..rows.len() {
-            if !seen.insert(s(&rows[idx], "id").to_owned()) {
+        let seen = if harness == "claude" {
+            sync_claude(
+                ctx,
+                adapter.as_ref(),
+                &mut con,
+                &mut cache,
+                &config,
+                &machine,
+                full,
+                &mut pending_stats,
+                &mut scanned,
+                &mut counts,
+            )?
+        } else if harness == "antigravity" {
+            sync_antigravity(
+                ctx,
+                adapter.as_ref(),
+                &mut con,
+                &mut cache,
+                &config,
+                &machine,
+                full,
+                &mut pending_stats,
+                &mut scanned,
+                &mut counts,
+            )?
+        } else {
+            let rows = if harness == "t3" {
+                T3::normalized_sessions(ctx)
+            } else {
+                adapter.sessions(ctx, None, true)
+            };
+            let Ok(mut rows) = rows else {
+                coverage.insert(
+                    harness,
+                    json!({"status":"unreadable","sessions":0,"failed":1}),
+                );
                 continue;
-            }
-            scanned += 1;
-            if rows[idx]["repo"].is_null() {
-                rows[idx]["repo"] = json!(cache.repo_root(s(&rows[idx], "cwd")));
-            }
-            let scope = config.classify(&rows[idx]);
-            match check_fast_skip(ctx, &cache, harness, &rows[idx], &machine, scope, full) {
-                Ok(FastDecision::Skip(stat)) => {
-                    if let Some(pending) = stat {
-                        cache
-                            .source_stats
-                            .insert(pending.key.clone(), pending.new_stat.clone());
-                        pending_stats.push(*pending);
+            };
+            let mut seen = HashSet::with_capacity(rows.len());
+            let mut batch: Vec<BatchItem<'_>> = Vec::new();
+            for idx in 0..rows.len() {
+                if !seen.insert(s(&rows[idx], "id").to_owned()) {
+                    continue;
+                }
+                scanned += 1;
+                if rows[idx]["repo"].is_null() {
+                    rows[idx]["repo"] = json!(cache.repo_root(s(&rows[idx], "cwd")));
+                }
+                let scope = config.classify(&rows[idx]);
+                match check_fast_skip(
+                    ctx, &con, &cache, harness, &rows[idx], &machine, scope, full, false, None,
+                ) {
+                    Ok(FastDecision::Skip(stat)) => {
+                        if let Some(pending) = stat {
+                            record_pending_stat(&mut cache, &mut pending_stats, *pending);
+                        }
+                    }
+                    Ok(FastDecision::NeedsWrite { force_full }) => {
+                        batch.push(BatchItem {
+                            idx,
+                            scope,
+                            prior_diag: false,
+                            row_stamp: None,
+                            force_full,
+                        });
+                        if batch.len() >= BATCH_SESSIONS {
+                            let target = BatchTarget {
+                                ctx,
+                                adapter: adapter.as_ref(),
+                                rows: &rows,
+                                host: &machine,
+                                full,
+                            };
+                            flush_batch(
+                                &target,
+                                &mut con,
+                                &mut cache,
+                                &mut batch,
+                                &mut counts,
+                                None,
+                            )?;
+                        }
+                    }
+                    Err(error) => {
+                        if is_fatal_sqlite_error(&error) {
+                            return Err(error).context("write normalized session");
+                        }
+                        counts.1 += 1;
                     }
                 }
-                Ok(FastDecision::NeedsWrite) => {
-                    batch.push((idx, scope));
-                    if batch.len() >= BATCH_SESSIONS {
-                        let target = BatchTarget {
-                            ctx,
-                            adapter: adapter.as_ref(),
-                            rows: &rows,
-                            host: &machine,
-                            full,
-                        };
-                        flush_batch(&target, &mut con, &mut cache, &mut batch, &mut counts)?;
+            }
+            let target = BatchTarget {
+                ctx,
+                adapter: adapter.as_ref(),
+                rows: &rows,
+                host: &machine,
+                full,
+            };
+            flush_batch(&target, &mut con, &mut cache, &mut batch, &mut counts, None)?;
+            if harness == "t3" {
+                match T3::normalized_links(ctx) {
+                    Ok((aliases, edges)) => {
+                        put_aliases(&mut con, &rows, &aliases, &edges, &config, &machine)?
                     }
-                }
-                Err(error) => {
-                    if is_fatal_sqlite_error(&error) {
-                        return Err(error).context("write normalized session");
-                    }
-                    counts.1 += 1;
+                    Err(_) => counts.1 += 1,
                 }
             }
-        }
-        let target = BatchTarget {
-            ctx,
-            adapter: adapter.as_ref(),
-            rows: &rows,
-            host: &machine,
-            full,
+            seen
         };
-        flush_batch(&target, &mut con, &mut cache, &mut batch, &mut counts)?;
         changed = counts.0;
-        let mut failed = counts.1;
-        if harness == "t3" {
-            match T3::normalized_links(ctx) {
-                Ok((aliases, edges)) => {
-                    put_aliases(&mut con, &rows, &aliases, &edges, &config, &machine)?
-                }
-                Err(_) => failed += 1,
-            }
-        }
+        let failed = counts.1;
         let diagnostics = ctx.diagnostics.borrow().len() - diagnostics_start;
         let gaps: i64 = if harness == "claude" {
             delivery_gaps(&con, &machine, &seen)?
@@ -3233,5 +4029,294 @@ mod tests {
             .query_row("PRAGMA synchronous", [], |r| r.get(0))
             .unwrap();
         assert_eq!(sync, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_mismatch_refreshes_scope_and_defers_without_refresh() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let old_time = SystemTime::now() - Duration::from_secs(3600);
+        let backdate = |p: &Path, offset_secs: u64| {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(old_time + Duration::from_secs(offset_secs))
+                .unwrap();
+        };
+        let proj = dir.path().join(".claude/projects/sample");
+        fs::create_dir_all(&proj).unwrap();
+        let scope_path = dir.path().join("scope.toml");
+        fs::write(
+            &scope_path,
+            "schema = 1\ndefault = \"personal\"\n[[rule]]\nscope = \"company\"\npath = [\"/work/company\"]\n",
+        )
+        .unwrap();
+
+        let mut ctx = Context::from_env();
+        ctx.home = dir.path().to_path_buf();
+        ctx.cache_dir = dir.path().join("cache");
+        ctx.out_dir = dir.path().join("out");
+        ctx.data_home = Some(dir.path().join("data"));
+        ctx.host_id = Some("test-host".into());
+        let config = ScopeConfig::load(&ctx, Some(&scope_path)).unwrap();
+        let db_path = ctx.cache_dir.join("traces.sqlite");
+        let mut con = open_writer(&db_path).unwrap();
+        let machine = host(&ctx);
+        let mut cache = SyncCache::load(&con, &machine, config.explicit).unwrap();
+        cache.racy_cutoff_ns = i64::MAX;
+        let adapter = claude::Claude;
+
+        let s1 = proj.join("snap-refresh.jsonl");
+        fs::write(
+            &s1,
+            "{\"type\":\"file-history-snapshot\",\"timestamp\":\"2026-12-06T21:00:00Z\"}\n",
+        )
+        .unwrap();
+        backdate(&s1, 0);
+        let cand1 = claude::SyncCandidate {
+            home_tilde: "~/.claude".into(),
+            path: s1.clone(),
+            is_sub: false,
+            raw_id: "snap-refresh".into(),
+            meta: fs::metadata(&s1).unwrap(),
+        };
+        let (row1, scope1, stamp1, diag1) =
+            extract_claude_row(&ctx, &cand1, &mut cache, &config).unwrap();
+        assert_eq!(scope1, "personal");
+        assert!(stamp1.is_some());
+
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&s1)
+            .unwrap()
+            .write_all(
+                b"{\"type\":\"user\",\"uuid\":\"u-co-1\",\"timestamp\":\"2026-12-06T21:01:00Z\",\"cwd\":\"/work/company/app\",\"message\":{\"content\":\"company prompt one\"}}\n",
+            )
+            .unwrap();
+        backdate(&s1, 60);
+
+        let rows1 = [row1];
+        let cands1 = [cand1];
+        let mut batch1 = vec![BatchItem {
+            idx: 0,
+            scope: scope1,
+            prior_diag: diag1,
+            row_stamp: stamp1,
+            force_full: false,
+        }];
+        let mut counts1 = (0usize, 0usize);
+        let target1 = BatchTarget {
+            ctx: &ctx,
+            adapter: &adapter,
+            rows: &rows1,
+            host: &machine,
+            full: false,
+        };
+        let mut refresh1 =
+            |i: usize, c: &mut SyncCache| extract_claude_row(&ctx, &cands1[i], c, &config);
+        flush_batch(
+            &target1,
+            &mut con,
+            &mut cache,
+            &mut batch1,
+            &mut counts1,
+            Some(&mut refresh1),
+        )
+        .unwrap();
+        assert_eq!(counts1, (1, 0));
+        let sess_scope1: String = con
+            .query_row(
+                "SELECT scope FROM sessions WHERE session_id='snap-refresh'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let bad_events1: i64 = con
+            .query_row(
+                "SELECT count(*) FROM events WHERE session_id='snap-refresh' AND scope!='company'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let wm_scope1: String = con
+            .query_row(
+                "SELECT scope FROM watermarks WHERE session_id='snap-refresh'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let key1 = source_key(&machine, "claude", "~/.claude", "snap-refresh");
+        let stat1 = source_stat_con(&con, &key1).unwrap().unwrap();
+        assert_eq!(sess_scope1, "company");
+        assert_eq!(bad_events1, 0);
+        assert_eq!(wm_scope1, "company");
+        assert_eq!(stat1.stat_skip_ok, STAT_SKIP_ELIGIBLE);
+        let after_stamp1 = file_stamp(&fs::metadata(&s1).unwrap());
+        assert!(cache.can_stat_skip_claude(&key1, &after_stamp1, &machine, &config));
+
+        let s2 = proj.join("snap-defer.jsonl");
+        fs::write(
+            &s2,
+            "{\"type\":\"file-history-snapshot\",\"timestamp\":\"2026-12-06T21:00:00Z\"}\n",
+        )
+        .unwrap();
+        backdate(&s2, 0);
+        let initial_len2 = fs::metadata(&s2).unwrap().len() as i64;
+        let cand2 = claude::SyncCandidate {
+            home_tilde: "~/.claude".into(),
+            path: s2.clone(),
+            is_sub: false,
+            raw_id: "snap-defer".into(),
+            meta: fs::metadata(&s2).unwrap(),
+        };
+        let (row2_init, scope2_init, stamp2_init, diag2_init) =
+            extract_claude_row(&ctx, &cand2, &mut cache, &config).unwrap();
+        let rows2_init = [row2_init];
+        let mut batch2_init = vec![BatchItem {
+            idx: 0,
+            scope: scope2_init,
+            prior_diag: diag2_init,
+            row_stamp: stamp2_init,
+            force_full: false,
+        }];
+        let mut counts2_init = (0usize, 0usize);
+        let target2_init = BatchTarget {
+            ctx: &ctx,
+            adapter: &adapter,
+            rows: &rows2_init,
+            host: &machine,
+            full: false,
+        };
+        flush_batch(
+            &target2_init,
+            &mut con,
+            &mut cache,
+            &mut batch2_init,
+            &mut counts2_init,
+            None,
+        )
+        .unwrap();
+        assert_eq!(counts2_init, (1, 0));
+
+        let (row2_stale, scope2_stale, stamp2_stale, diag2_stale) =
+            extract_claude_row(&ctx, &cand2, &mut cache, &config).unwrap();
+        assert_eq!(scope2_stale, "personal");
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&s2)
+            .unwrap()
+            .write_all(
+                b"{\"type\":\"user\",\"uuid\":\"u-co-2\",\"timestamp\":\"2026-12-06T21:02:00Z\",\"cwd\":\"/work/company/app\",\"message\":{\"content\":\"company prompt two\"}}\n",
+            )
+            .unwrap();
+        backdate(&s2, 60);
+
+        let rows2_stale = [row2_stale];
+        let mut batch2_stale = vec![BatchItem {
+            idx: 0,
+            scope: scope2_stale,
+            prior_diag: diag2_stale,
+            row_stamp: stamp2_stale,
+            force_full: false,
+        }];
+        let mut counts2_stale = (0usize, 0usize);
+        let target2_stale = BatchTarget {
+            ctx: &ctx,
+            adapter: &adapter,
+            rows: &rows2_stale,
+            host: &machine,
+            full: false,
+        };
+        flush_batch(
+            &target2_stale,
+            &mut con,
+            &mut cache,
+            &mut batch2_stale,
+            &mut counts2_stale,
+            None,
+        )
+        .unwrap();
+        assert_eq!(counts2_stale, (0, 1));
+        let wm_offset2: i64 = con
+            .query_row(
+                "SELECT byte_offset FROM watermarks WHERE session_id='snap-defer'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(wm_offset2, initial_len2);
+        let key2 = source_key(&machine, "claude", "~/.claude", "snap-defer");
+        let after_stamp2 = file_stamp(&fs::metadata(&s2).unwrap());
+        assert!(!cache.can_stat_skip_claude(&key2, &after_stamp2, &machine, &config));
+
+        let (row2_fresh, scope2_fresh, stamp2_fresh, diag2_fresh) =
+            extract_claude_row(&ctx, &cand2, &mut cache, &config).unwrap();
+        assert_eq!(scope2_fresh, "company");
+        let rows2_fresh = [row2_fresh];
+        let mut batch2_fresh = vec![BatchItem {
+            idx: 0,
+            scope: scope2_fresh,
+            prior_diag: diag2_fresh,
+            row_stamp: stamp2_fresh,
+            force_full: false,
+        }];
+        let mut counts2_fresh = (0usize, 0usize);
+        let target2_fresh = BatchTarget {
+            ctx: &ctx,
+            adapter: &adapter,
+            rows: &rows2_fresh,
+            host: &machine,
+            full: false,
+        };
+        flush_batch(
+            &target2_fresh,
+            &mut con,
+            &mut cache,
+            &mut batch2_fresh,
+            &mut counts2_fresh,
+            None,
+        )
+        .unwrap();
+        assert_eq!(counts2_fresh, (1, 0));
+        let sess_scope2: String = con
+            .query_row(
+                "SELECT scope FROM sessions WHERE session_id='snap-defer'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sess_scope2, "company");
+        assert!(cache.can_stat_skip_claude(&key2, &after_stamp2, &machine, &config));
+
+        cache
+            .sources
+            .get_mut(&key2)
+            .unwrap()
+            .stat
+            .as_mut()
+            .unwrap()
+            .stat_skip_ok = STAT_SKIP_UNVERIFIED;
+        assert!(!cache.can_stat_skip_claude(&key2, &after_stamp2, &machine, &config));
+        cache
+            .sources
+            .get_mut(&key2)
+            .unwrap()
+            .stat
+            .as_mut()
+            .unwrap()
+            .stat_skip_ok = STAT_SKIP_INELIGIBLE;
+        assert!(!cache.can_stat_skip_claude(&key2, &after_stamp2, &machine, &config));
+        cache
+            .sources
+            .get_mut(&key2)
+            .unwrap()
+            .stat
+            .as_mut()
+            .unwrap()
+            .stat_skip_ok = STAT_SKIP_ELIGIBLE;
+        assert!(cache.can_stat_skip_claude(&key2, &after_stamp2, &machine, &config));
     }
 }

@@ -399,6 +399,84 @@ pub(crate) fn full_transcript(compact: &Path) -> Option<PathBuf> {
     full.is_file().then_some(full)
 }
 
+pub(crate) fn full_transcript_meta(compact: &Path) -> Option<std::fs::Metadata> {
+    let full = compact.with_file_name("transcript_full.jsonl");
+    std::fs::metadata(&full).ok().filter(|m| m.is_file())
+}
+
+pub(crate) struct SyncCandidate {
+    pub(crate) home: PathBuf,
+    pub(crate) home_tilde: String,
+    pub(crate) conv_id: String,
+    pub(crate) path: PathBuf,
+    pub(crate) meta: std::fs::Metadata,
+    pub(crate) summary: Option<Value>,
+}
+
+pub(crate) fn sync_candidates(ctx: &Context) -> Vec<SyncCandidate> {
+    let mut out = Vec::new();
+    for home in discover_homes(ctx) {
+        let home_tilde = ctx.tilde(&home);
+        let mut summaries = summary_map(ctx, &home);
+        let brain = home.join("brain");
+        for dir in entries(ctx, &brain) {
+            if !dir.is_dir() {
+                continue;
+            }
+            let Some(conv_id) = dir.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let path = transcript_path(&home, conv_id);
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let summary = summaries.remove(conv_id);
+            out.push(SyncCandidate {
+                home: home.clone(),
+                home_tilde: home_tilde.clone(),
+                conv_id: conv_id.to_owned(),
+                path,
+                meta,
+                summary,
+            });
+        }
+        ctx.cover("antigravity", Some(&home), "sessions", "read", None);
+    }
+    out
+}
+
+#[derive(Default)]
+pub(crate) struct SyncMetaCache {
+    cache: Option<Value>,
+    dirty: bool,
+}
+
+impl SyncMetaCache {
+    pub(crate) fn build_row(&mut self, ctx: &Context, cand: &SyncCandidate) -> Session {
+        let cache = self.cache.get_or_insert_with(|| load_meta_cache(ctx));
+        build_row(
+            ctx,
+            &cand.home,
+            &cand.conv_id,
+            &cand.path,
+            cand.summary.as_ref(),
+            Some(cache),
+            &mut self.dirty,
+        )
+    }
+
+    pub(crate) fn finish(self, ctx: &Context) {
+        if self.dirty
+            && let Some(cache) = self.cache
+        {
+            save_meta_cache(ctx, &cache);
+        }
+    }
+}
+
 pub(crate) fn needs_expansion(compact: &Value) -> bool {
     compact["step_index"].as_i64().is_some()
         && compact["truncated_fields"]
