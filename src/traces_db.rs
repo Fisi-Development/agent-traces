@@ -463,7 +463,7 @@ impl SyncCache {
         )
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn can_stat_skip_claude(
         &mut self,
         key: &str,
