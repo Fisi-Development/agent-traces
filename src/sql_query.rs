@@ -316,7 +316,9 @@ pub(crate) fn scope_views(con: &Connection, scope: &str) -> Result<()> {
 }
 
 pub(crate) fn readonly(path: &Path) -> Result<Connection> {
-    readonly_with_timeout(path, Duration::ZERO)
+    let con = readonly_with_timeout(path, Duration::ZERO)?;
+    traces_db::check_schema(&con)?;
+    Ok(con)
 }
 
 pub(crate) fn readonly_with_timeout(path: &Path, timeout: Duration) -> Result<Connection> {
@@ -329,7 +331,6 @@ pub(crate) fn readonly_with_timeout(path: &Path, timeout: Duration) -> Result<Co
     con.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
     con.pragma_update(None, "trusted_schema", false)?;
     // The optional rusqlite extension loader is disabled at build time.
-    traces_db::check_schema(&con)?;
     Ok(con)
 }
 

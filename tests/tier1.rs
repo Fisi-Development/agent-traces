@@ -1269,6 +1269,10 @@ fn concurrent_sync_and_scrubbed_id_collision_preserve_sequences() {
         .unwrap();
     assert_eq!(count, 10);
     assert_eq!(next_seq, 10);
+    let mode: String = con
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
 
     lines(
         &shared,
@@ -2506,4 +2510,74 @@ fn redacted_claude_minimal_scope_check_tracks_scope_repo_subagents_edits_and_mal
         .unwrap();
     assert_eq!(raw_leaks_after, 0);
     fts_integrity(&con);
+}
+
+#[test]
+fn sync_db_reports_a_locked_store_as_locked_and_rejects_a_foreign_one() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.path("cache")).unwrap();
+    let holder = fixture.db();
+    holder
+        .execute_batch(
+            "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
+             INSERT INTO meta VALUES ('schema_version','1');
+             BEGIN EXCLUSIVE; INSERT INTO meta VALUES ('pending','1');",
+        )
+        .unwrap();
+    let locked = fixture.run(&["sync-db"]);
+    let stderr = String::from_utf8_lossy(&locked.stderr);
+    assert!(!locked.status.success());
+    assert!(
+        !stderr.contains("not a normalized traces store"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("locked"), "{stderr}");
+    holder.execute_batch("ROLLBACK").unwrap();
+
+    holder
+        .execute_batch("DROP TABLE meta; CREATE TABLE other(x)")
+        .unwrap();
+    let foreign = fixture.run(&["sync-db"]);
+    let stderr = String::from_utf8_lossy(&foreign.stderr);
+    assert!(!foreign.status.success());
+    assert!(stderr.contains("not a normalized traces store"), "{stderr}");
+
+    holder
+        .execute_batch("DROP TABLE other; CREATE TABLE sqliteArchive(x)")
+        .unwrap();
+    let lookalike = fixture.run(&["sync-db"]);
+    let stderr = String::from_utf8_lossy(&lookalike.stderr);
+    assert!(!lookalike.status.success());
+    assert!(stderr.contains("not a normalized traces store"), "{stderr}");
+    let tables: i64 = holder
+        .query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(tables, 1);
+}
+
+#[test]
+fn sync_db_initializes_a_store_another_writer_switched_to_wal_before_its_schema() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.path("cache")).unwrap();
+    let mode: String = fixture
+        .db()
+        .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    assert!(
+        fs::metadata(fixture.path("cache/traces.sqlite"))
+            .unwrap()
+            .len()
+            > 0
+    );
+    fixture.sync();
+    let version: String = fixture
+        .db()
+        .query_row(
+            "SELECT value FROM meta WHERE key='schema_version'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, "1");
 }

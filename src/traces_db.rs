@@ -49,6 +49,26 @@ pub fn event_key(harness: &str, source_key: &str, native_id: &str, block_idx: us
         .to_owned()
 }
 
+fn is_locked(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(e, _)
+            if matches!(
+                e.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
+fn store_error(error: rusqlite::Error) -> anyhow::Error {
+    let context = if is_locked(&error) {
+        "traces store is locked by another writer; retry"
+    } else {
+        "database is not a normalized traces store"
+    };
+    anyhow::Error::new(error).context(context)
+}
+
 pub(crate) fn check_schema(con: &Connection) -> Result<()> {
     let version: String = con
         .query_row(
@@ -56,12 +76,21 @@ pub(crate) fn check_schema(con: &Connection) -> Result<()> {
             [],
             |row| row.get(0),
         )
-        .context("database is not a normalized traces store")?;
+        .map_err(store_error)?;
     ensure!(
         version == SCHEMA_VERSION.to_string(),
         "unsupported normalized traces schema {version}"
     );
     Ok(())
+}
+
+fn has_store_objects(con: &Connection) -> Result<bool> {
+    con.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE substr(name, 1, 7) <> 'sqlite_')",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(store_error)
 }
 
 fn has_source_stats_column(con: &Connection, name: &str) -> bool {
@@ -91,12 +120,7 @@ fn open_writer(path: &Path) -> Result<Connection> {
     }
     let mut con = Connection::open(path)?;
     con.busy_timeout(SYNC_BUSY_TIMEOUT)?;
-    let tables: i64 = con.query_row(
-        "SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'",
-        [],
-        |row| row.get(0),
-    )?;
-    let initialized = if tables > 0 {
+    let initialized = if has_store_objects(&con)? {
         check_schema(&con)?;
         has_source_stats_column(&con, "ctime_ns") && has_source_stats_column(&con, "stat_skip_ok")
     } else {
@@ -104,12 +128,7 @@ fn open_writer(path: &Path) -> Result<Connection> {
     };
     if !initialized {
         let tx = con.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let tables: i64 = tx.query_row(
-            "SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'",
-            [],
-            |row| row.get(0),
-        )?;
-        if tables == 0 {
+        if !has_store_objects(&tx)? {
             tx.execute_batch(include_str!("traces_schema.sql"))?;
             crate::sql_query::create_derived_views(&tx, None)?;
             tx.execute(
@@ -148,8 +167,11 @@ fn open_writer(path: &Path) -> Result<Connection> {
     }
     con.pragma_update(None, "foreign_keys", true)?;
     let journal_mode: String = con.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
-    if !journal_mode.eq_ignore_ascii_case("wal") {
-        con.pragma_update(None, "journal_mode", "WAL")?;
+    if !journal_mode.eq_ignore_ascii_case("wal")
+        && let Err(error) = con.pragma_update(None, "journal_mode", "WAL")
+        && !is_locked(&error)
+    {
+        return Err(error.into());
     }
     con.pragma_update(None, "cache_size", -65536)?;
     con.pragma_update(None, "temp_store", "MEMORY")?;
@@ -3749,7 +3771,10 @@ pub fn sync(ctx: &Context, db: Option<&Path>, config: Option<&Path>, full: bool)
             "choose a normalized database path"
         );
         if canonical.metadata()?.len() != 0 {
-            crate::sql_query::readonly_with_timeout(&canonical, SYNC_BUSY_TIMEOUT)?;
+            let con = crate::sql_query::readonly_with_timeout(&canonical, SYNC_BUSY_TIMEOUT)?;
+            if has_store_objects(&con)? {
+                check_schema(&con)?;
+            }
         }
     }
     let mut con = open_writer(&db)?;
