@@ -205,23 +205,28 @@ fn batch(
     }
     let mut skills: HashMap<String, Vec<Value>> = HashMap::new();
     {
-        let mut stmt = con.prepare_cached(
-            "SELECT a.event_key,a.skill_name,a.path FROM session_skills a JOIN events e USING(event_key)
-             WHERE e.session_id=?1 AND e.host=?2 AND e.seq>=?3 AND e.seq<?4 ORDER BY e.seq,a.rowid",
-        )?;
+        let skill_sql = if crate::traces_db::has_session_skills_source(con) {
+            "SELECT a.event_key,a.skill_name,a.path,a.source FROM session_skills a JOIN events e USING(event_key)
+             WHERE e.session_id=?1 AND e.host=?2 AND e.seq>=?3 AND e.seq<?4 ORDER BY e.seq,a.rowid"
+        } else {
+            "SELECT a.event_key,a.skill_name,a.path,'tool' FROM session_skills a JOIN events e USING(event_key)
+             WHERE e.session_id=?1 AND e.host=?2 AND e.seq>=?3 AND e.seq<?4 ORDER BY e.seq,a.rowid"
+        };
+        let mut stmt = con.prepare_cached(skill_sql)?;
         let rows = stmt.query_map(params![session, host, range.start, range.end], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
             ))
         })?;
         for row in rows {
-            let (key, skill_name, path) = row?;
+            let (key, skill_name, path, source) = row?;
             skills
                 .entry(key)
                 .or_default()
-                .push(json!({"skill_name": skill_name, "path": path}));
+                .push(json!({"skill_name": skill_name, "path": path, "source": source}));
         }
     }
     let mut stmt = con.prepare_cached(
@@ -335,7 +340,7 @@ fn stream(
     );
     emit(
         output,
-        &json!({"op":"header","schema":traces_db::SCHEMA_VERSION,"source":"local",
+        &json!({"op":"header","schema":1,"source":"local",
         "coverage":coverage,"cursor":cursor,"latest_revision":ceiling}),
     )?;
     let mut emitted = 0_i64;

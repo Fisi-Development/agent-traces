@@ -165,6 +165,163 @@ fn antigravity_sync_expands_only_matching_truncated_steps() {
     assert_eq!(events(&con), before);
 }
 
+fn skill_rows(con: &Connection) -> Vec<String> {
+    con.prepare("SELECT skill_name || ':' || source FROM session_skills ORDER BY skill_name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+#[test]
+fn skill_reads_pair_antigravity_results_and_clean_quoted_paths() {
+    let fixture = Fixture::new();
+    let path = fixture
+        .path(".gemini/antigravity-cli/brain/sample/.system_generated/logs/transcript.jsonl");
+    lines(
+        &path,
+        &[
+            json!({"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-06T21:00:00Z","content":"read"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-12-06T21:00:01Z",
+               "tool_calls":[{"name":"read_file","args":{"Path":"\"/path/skills/mayfly/SKILL.md\""}}]}),
+            json!({"step_index":2,"type":"GENERIC","source":"MODEL","created_at":"2026-12-06T21:00:02Z","status":"DONE","content":"ok"}),
+            json!({"step_index":3,"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-12-06T21:00:03Z",
+            "tool_calls":[
+                {"name":"read_file","args":{"Path":"\"C:\\\\Users\\\\dev\\\\.agents\\\\skills\\\\win-skill\\\\SKILL.md\""}},
+                {"name":"read_file","args":{"Path":"skills/error/SKILL.md"}},
+                {"name":"run_command","args":{"CommandLine":"\"cat \\\"/path/skills/shell-skill/SKILL.md\\\"\\n\""}}
+            ]}),
+            json!({"step_index":4,"type":"GENERIC","source":"MODEL","created_at":"2026-12-06T21:00:04Z","status":"DONE","content":"ok"}),
+            json!({"step_index":5,"type":"GENERIC","source":"MODEL","created_at":"2026-12-06T21:00:05Z","status":"ERROR","content":"failed"}),
+            json!({"step_index":6,"type":"GENERIC","source":"MODEL","created_at":"2026-12-06T21:00:06Z","status":"DONE","content":"ok"}),
+            json!({"step_index":7,"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-12-06T21:00:07Z",
+               "tool_calls":[{"name":"read_file","args":{"Path":"skills/dropped/SKILL.md"}}]}),
+            json!({"step_index":8,"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-12-06T21:00:08Z",
+               "tool_calls":[{"name":"read_file","args":{"Path":"skills/kept/SKILL.md"}}]}),
+            json!({"step_index":9,"type":"GENERIC","source":"MODEL","created_at":"2026-12-06T21:00:09Z","status":"DONE","content":"ok"}),
+            json!({"step_index":10,"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-12-06T21:00:10Z",
+               "tool_calls":[{"name":"read_file","args":{"Path":"skills/dropped-append/SKILL.md"}}]}),
+            json!({"step_index":11,"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-12-06T21:00:11Z",
+               "tool_calls":[{"name":"read_file","args":{"Path":"skills/appended/SKILL.md"}}]}),
+        ],
+        false,
+    );
+    fixture.sync();
+    lines(
+        &path,
+        &[
+            json!({"step_index":12,"type":"GENERIC","source":"MODEL","created_at":"2026-12-06T21:00:12Z","status":"DONE","content":"ok"}),
+        ],
+        true,
+    );
+    fixture.sync();
+    let con = fixture.db();
+    assert_eq!(
+        skill_rows(&con),
+        [
+            "appended:file_read",
+            "kept:file_read",
+            "mayfly:file_read",
+            "shell-skill:shell_read",
+            "win-skill:file_read"
+        ]
+    );
+    assert_eq!(con.query_row("SELECT count(*) FROM session_files WHERE path='/path/skills/mayfly/SKILL.md' AND op='read'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    assert_eq!(con.query_row(r"SELECT count(*) FROM session_files WHERE path='C:\Users\dev\.agents\skills\win-skill\SKILL.md' AND op='read'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+}
+
+#[test]
+fn skill_reads_require_success_across_sync_and_export_provenance() {
+    let fixture = Fixture::new();
+    let path = fixture.path(ROLLOUT);
+    let mut rows = vec![codex_records().remove(0)];
+    for (id, cmd) in [
+        ("cat", "cat ~/.agents/skills/delegate/SKILL.md"),
+        ("git", "git diff skills/delegate/SKILL.md"),
+        ("err", "cat skills/error/SKILL.md"),
+        ("pending", "cat skills/pending/SKILL.md"),
+    ] {
+        rows.push(json!({"type":"response_item","timestamp":"2026-12-06T21:00:01Z","payload":{"type":"function_call",
+            "name":"exec_command","call_id":id,"arguments":json!({"cmd":cmd}).to_string()}}));
+    }
+    rows.push(json!({"type":"response_item","timestamp":"2026-12-06T21:00:02Z","payload":{"type":"custom_tool_call",
+        "name":"exec","call_id":"js","input":"await tools.exec_command({cmd: 'cat skills/sample/SKILL.md'})"}}));
+    lines(&path, &rows, false);
+    fixture.sync();
+    let con = fixture.db();
+    assert!(skill_rows(&con).is_empty());
+    for id in ["cat", "git", "err", "js"] {
+        lines(
+            &path,
+            &[
+                json!({"type":"response_item","timestamp":"2026-12-06T21:00:03Z","payload":{
+            "type":if id=="js" {"custom_tool_call_output"} else {"function_call_output"},
+            "call_id":id,"exit_code":if id=="err" {1} else {0},"output":"result"}}),
+            ],
+            true,
+        );
+    }
+    lines(
+        &fixture.path(".claude/projects/sample/skill.jsonl"),
+        &[
+            json!({"type":"user","uuid":"u1","timestamp":"2026-12-06T21:00:00Z","cwd":"/work/sample","message":{"content":"read"}}),
+            json!({"type":"assistant","uuid":"a1","timestamp":"2026-12-06T21:00:01Z","message":{"content":[
+            {"type":"tool_use","id":"load","name":"Skill","input":{"skill":"native"}}]}}),
+        ],
+        false,
+    );
+    fixture.sync();
+    let expected = ["delegate:shell_read", "native:tool", "sample:shell_read"];
+    assert_eq!(skill_rows(&con), expected);
+    lines(
+        &path,
+        &[
+            json!({"type":"event_msg","timestamp":"2026-12-06T21:00:04Z","payload":{
+        "type":"item_completed","item":{"type":"CommandExecution","call_id":"cat","aggregated_output":"result",
+        "exit_code":0,"status":"completed"}}}),
+        ],
+        true,
+    );
+    fixture.sync();
+    assert_eq!(skill_rows(&con), expected);
+    assert!(
+        fixture
+            .ok(&["sql", "SELECT source FROM session_skills", "--json"])
+            .contains("shell_read")
+    );
+    let cursor = fixture.path("skill-cursor.json");
+    let delta: Vec<Value> = fixture
+        .ok(&["export-delta", "--cursor", cursor.to_str().unwrap()])
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(delta[0]["schema"], 1);
+    let mut skills: Vec<_> = delta
+        .iter()
+        .flat_map(|row| row["events"].as_array().into_iter().flatten())
+        .flat_map(|e| e["skills"].as_array().into_iter().flatten())
+        .map(|k| {
+            format!(
+                "{}:{}",
+                k["skill_name"].as_str().unwrap(),
+                k["source"].as_str().unwrap()
+            )
+        })
+        .collect();
+    skills.sort();
+    assert_eq!(skills, expected);
+    con.execute_batch(
+        "DELETE FROM session_skills WHERE source='shell_read';
+        ALTER TABLE session_skills DROP COLUMN source;
+        UPDATE meta SET value='1' WHERE key='schema_version';",
+    )
+    .unwrap();
+    fixture.sync();
+    assert_eq!(skill_rows(&con), expected);
+    assert_eq!(fixture.sync()["changed"], 0);
+}
+
 #[test]
 fn codex_split_parse_every_boundary_and_rewrite() {
     let records = codex_records();
@@ -267,6 +424,15 @@ fn opencode_part_mutation_replaces_index_and_links() {
     let before = events(&con);
     fixture.ok(&["sync-db", "--full"]);
     assert_eq!(events(&con), before);
+    let read = json!({"type":"tool","name":"read","id":"read1","state":{"status":"completed",
+        "input":{"filePath":"skills/other/SKILL.md"},"content":"ok"}});
+    oc.execute(
+        "UPDATE session_part SET data=?,time_updated=time_updated+1000",
+        [read.to_string()],
+    )
+    .unwrap();
+    fixture.sync();
+    assert_eq!(skill_rows(&con), ["other:file_read", "sample:adapter"]);
     fts_integrity(&con);
 }
 
@@ -2579,7 +2745,7 @@ fn sync_db_initializes_a_store_another_writer_switched_to_wal_before_its_schema(
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(version, "1");
+    assert_eq!(version, "2");
 }
 
 #[test]

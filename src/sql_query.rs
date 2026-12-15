@@ -165,7 +165,14 @@ fn approved(table: &str, column: &str) -> bool {
         ],
         "session_files" => &["event_key", "session_id", "scope", "path", "op"],
         "session_commits" => &["event_key", "session_id", "scope", "sha"],
-        "session_skills" => &["event_key", "session_id", "scope", "skill_name", "path"],
+        "session_skills" => &[
+            "event_key",
+            "session_id",
+            "scope",
+            "skill_name",
+            "path",
+            "source",
+        ],
         "t3_aliases" => &[
             "t3_thread_id",
             "provider",
@@ -299,6 +306,7 @@ pub(crate) fn scope_views(con: &Connection, scope: &str) -> Result<()> {
     // The caller supplies a closed-enum label. Only our fixed TEMP views
     // are prepared while query_only is off. Main was opened read-only.
     con.pragma_update(None, "query_only", false)?;
+    let skills_has_source = traces_db::has_session_skills_source(con);
     for table in BASE_TABLES {
         let where_clause = match *table {
             "session_hosts" => format!("EXISTS (SELECT 1 FROM main.watermarks w WHERE
@@ -306,8 +314,13 @@ pub(crate) fn scope_views(con: &Connection, scope: &str) -> Result<()> {
             "t3_aliases" => format!("scope='{scope}' AND (parent_t3_thread_id IS NULL OR parent_scope='{scope}')"),
             _ => format!("scope='{scope}'"),
         };
+        let select_cols = if *table == "session_skills" && !skills_has_source {
+            "event_key, session_id, scope, skill_name, path, 'tool' AS source"
+        } else {
+            "*"
+        };
         con.execute_batch(&format!(
-            "CREATE TEMP VIEW {table} AS SELECT * FROM main.{table} WHERE {where_clause}"
+            "CREATE TEMP VIEW {table} AS SELECT {select_cols} FROM main.{table} WHERE {where_clause}"
         ))?;
     }
     create_derived_views(con, Some(scope))?;
@@ -317,7 +330,7 @@ pub(crate) fn scope_views(con: &Connection, scope: &str) -> Result<()> {
 
 pub(crate) fn readonly(path: &Path) -> Result<Connection> {
     let con = readonly_with_timeout(path, Duration::ZERO)?;
-    traces_db::check_schema(&con)?;
+    traces_db::check_readable_schema(&con)?;
     Ok(con)
 }
 

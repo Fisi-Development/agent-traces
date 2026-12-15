@@ -51,7 +51,7 @@ CREATE TABLE session_commits(
 CREATE TABLE session_skills(
     event_key TEXT NOT NULL REFERENCES events(event_key) ON DELETE CASCADE,
     session_id TEXT NOT NULL, scope TEXT NOT NULL, skill_name TEXT NOT NULL,
-    path TEXT NOT NULL, PRIMARY KEY(event_key,skill_name,path)
+    path TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'tool', PRIMARY KEY(event_key,skill_name,path)
 );
 CREATE INDEX files_session ON session_files(session_id);
 CREATE INDEX commits_session ON session_commits(session_id);

@@ -149,7 +149,9 @@ time is the whole-second difference between the session row's start and update.
 
 ## Normalized database
 
-`sync-db` writes scrubbed session metadata, events and their file, commit and skill references to `traces.sqlite` in the CLI cache. `--db PATH` selects another database. The local store uses schema version 1. JSONL sources resume from a byte offset plus a SHA-256 of the preceding 4 KiB. A changed tail or changed mutable SQLite session replaces that source's rows in a transaction. T3 contributes thread metadata and relationships. Provider stores supply the transcript text.
+`sync-db` writes scrubbed session metadata, events and their file, commit and skill references to `traces.sqlite` in the CLI cache. `--db PATH` selects another database. The first sync upgrades a version 1 store to version 2 and replays available transcripts to recover skill loads. JSONL sources resume from a byte offset plus a SHA-256 of the preceding 4 KiB. A changed tail or changed mutable SQLite session replaces that source's rows in a transaction. T3 contributes thread metadata and relationships. Provider stores supply the transcript text.
+
+The `source` column in `session_skills` distinguishes explicit skill calls (`tool`), adapter metadata (`adapter`), direct reads of a skill’s `SKILL.md` (`file_read`) and shell reads (`shell_read`). Reads attach to the successful result event. Explicit skill calls attach to the call event.
 
 An external TOML file selected by `--scope-config PATH` or `AGENT_TRACES_SCOPE_CONFIG` supplies ordered `[[rule]]` tables. Each rule sets `scope` and can list case-insensitive regular expressions for `path`, `repo` and `branch`. The first rule with a match in any field wins. Without a configuration, the scope is `unknown`.
 
@@ -164,7 +166,7 @@ path = ["^/work/sample/"]
 
 `sql` accepts one read-only SELECT over the public projections. Use `mcp` and `traces_search` for FTS5 MATCH queries. The JSON SQL reply has `columns`, positional `rows` and `truncated`. The five MCP tool schemas are in [mcp-tools.json](../schemas/mcp-tools.json).
 
-`export-delta` starts with a `header` record containing the schema version, starting cursor and local coverage. A `session_upsert` carries `session_id`, `session` and the host's `source_key`. Each `events_append` or `events_replace` carries `session_id`, `host` and `events`. Each event contains its file, commit and skill references. Apply replacements to the given session and host in one transaction. Deduplicate replayed appends by `event_key`. Exported session IDs are harness-qualified. The final `cursor` record gives the next position. The cursor file advances after the output is written. Use one cursor per destination and keep the output until the consumer acknowledges it.
+`export-delta` starts with a `header` record containing the wire schema version (1), starting cursor and local coverage. A `session_upsert` carries `session_id`, `session` and the host's `source_key`. Each `events_append` or `events_replace` carries `session_id`, `host` and `events`. Each event contains its file, commit and skill references. Each skill includes `source`. Older senders omit this field, which defaults to `tool`. Apply replacements to the given session and host in one transaction. Deduplicate replayed appends by `event_key`. Exported session IDs are harness-qualified. The final `cursor` record gives the next position. The cursor file advances after the output is written. Use one cursor per destination and keep the output until the consumer acknowledges it.
 
 Relationship updates use `t3_alias` with a separately scoped `alias` object.
 A single T3 thread can emit multiple `t3_alias` records.

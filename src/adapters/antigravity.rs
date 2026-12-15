@@ -368,7 +368,8 @@ pub(crate) fn event_records(r: &Value) -> Vec<Event> {
                 out.push(e);
             }
             if let Some(calls) = r["tool_calls"].as_array() {
-                for tc in calls {
+                let step = r["step_index"].as_i64();
+                for (index, tc) in calls.iter().enumerate() {
                     let mut e = Event::new("tool", "", ts);
                     e.name = opt_s(tc, "name");
                     e.input = tc
@@ -376,7 +377,7 @@ pub(crate) fn event_records(r: &Value) -> Vec<Event> {
                         .or_else(|| tc.get("arguments"))
                         .or_else(|| tc.get("input"))
                         .cloned();
-                    e.id = opt_s(tc, "id");
+                    e.id = opt_s(tc, "id").or_else(|| step.map(|s| format!("{s}:{index}")));
                     out.push(e);
                 }
             }
@@ -385,6 +386,7 @@ pub(crate) fn event_records(r: &Value) -> Vec<Event> {
             let text = s(r, "content").trim();
             if !text.is_empty() {
                 let mut e = Event::new("result", text, ts);
+                e.tool_use_id = opt_s(r, "tool_call_id").or_else(|| opt_s(r, "tool_use_id"));
                 e.error = s(r, "status").eq_ignore_ascii_case("ERROR");
                 out.push(e);
             }

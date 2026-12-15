@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs::{self, File},
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     iter::Peekable,
@@ -26,7 +26,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 const EPOCH: &str = "1970-01-01T00:00:00Z";
 const TAIL: u64 = 4096;
 const BATCH_SESSIONS: usize = 256;
@@ -69,7 +69,7 @@ fn store_error(error: rusqlite::Error) -> anyhow::Error {
     anyhow::Error::new(error).context(context)
 }
 
-pub(crate) fn check_schema(con: &Connection) -> Result<()> {
+fn schema_version(con: &Connection) -> Result<String> {
     let version: String = con
         .query_row(
             "SELECT value FROM meta WHERE key='schema_version'",
@@ -77,11 +77,34 @@ pub(crate) fn check_schema(con: &Connection) -> Result<()> {
             |row| row.get(0),
         )
         .map_err(store_error)?;
+    Ok(version)
+}
+
+pub(crate) fn check_schema(con: &Connection) -> Result<()> {
+    let version = schema_version(con)?;
     ensure!(
         version == SCHEMA_VERSION.to_string(),
         "unsupported normalized traces schema {version}"
     );
     Ok(())
+}
+
+pub(crate) fn check_readable_schema(con: &Connection) -> Result<u32> {
+    let version = schema_version(con)?;
+    match version.as_str() {
+        "1" => Ok(1),
+        v if v == SCHEMA_VERSION.to_string() => Ok(SCHEMA_VERSION),
+        _ => bail!("unsupported normalized traces schema {version}"),
+    }
+}
+
+pub(crate) fn has_session_skills_source(con: &Connection) -> bool {
+    con.prepare("PRAGMA table_info(session_skills)")
+        .and_then(|mut s| {
+            s.query_map([], |row| row.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .is_ok_and(|cols| cols.iter().any(|c| c == "source"))
 }
 
 fn has_store_objects(con: &Connection) -> Result<bool> {
@@ -121,8 +144,9 @@ fn open_writer(path: &Path) -> Result<Connection> {
     let mut con = Connection::open(path)?;
     con.busy_timeout(SYNC_BUSY_TIMEOUT)?;
     let initialized = if has_store_objects(&con)? {
-        check_schema(&con)?;
-        has_source_stats_column(&con, "ctime_ns") && has_source_stats_column(&con, "stat_skip_ok")
+        schema_version(&con)? == SCHEMA_VERSION.to_string()
+            && has_source_stats_column(&con, "ctime_ns")
+            && has_source_stats_column(&con, "stat_skip_ok")
     } else {
         false
     };
@@ -134,6 +158,12 @@ fn open_writer(path: &Path) -> Result<Connection> {
             tx.execute(
                 "INSERT INTO meta VALUES ('schema_version',?),('store_id',lower(hex(randomblob(16))))",
                 [SCHEMA_VERSION.to_string()],
+            )?;
+        } else if schema_version(&tx)? == "1" {
+            tx.execute_batch(
+                "ALTER TABLE session_skills ADD COLUMN source TEXT NOT NULL DEFAULT 'tool';
+                 UPDATE watermarks SET mode='replay' WHERE mode <> 'metadata';
+                 UPDATE meta SET value='2' WHERE key='schema_version';",
             )?;
         } else {
             check_schema(&tx)?;
@@ -861,21 +891,41 @@ fn input_evidence(event: &mut Event) {
         input
     };
     let name = event.name.as_deref().unwrap_or_default();
+    input_files(name, input, &mut event.files);
+    if matches!(name, "Skill" | "skill" | "skill_view")
+        && let Some(skill) = opt_s(input, "skill").or_else(|| opt_s(input, "name"))
+    {
+        event.skills.push((skill, opt_s(input, "path")));
+    }
+}
+
+fn decode_json_string(raw: &str) -> String {
+    if raw.starts_with('"')
+        && let Ok(decoded) = serde_json::from_str::<String>(raw)
+    {
+        return decoded;
+    }
+    raw.to_owned()
+}
+
+fn input_files(name: &str, input: &Value, files: &mut Vec<(String, String)>) {
     let operation = match name.to_ascii_lowercase().as_str() {
         "read" | "read_file" | "view" => "read",
         "write" | "write_file" | "create_file" => "write",
         "edit" | "edit_file" | "patch" | "apply_patch" | "multiedit" => "edit",
         _ => "access",
     };
-    for key in ["file_path", "filePath", "path", "filename"] {
+    for key in [
+        "file_path",
+        "filePath",
+        "path",
+        "filename",
+        "Path",
+        "TargetFile",
+    ] {
         if let Some(path) = opt_s(input, key) {
-            event.files.push((path, operation.to_owned()));
+            files.push((decode_json_string(&path), operation.to_owned()));
         }
-    }
-    if matches!(name, "Skill" | "skill" | "skill_view")
-        && let Some(skill) = opt_s(input, "skill").or_else(|| opt_s(input, "name"))
-    {
-        event.skills.push((skill, opt_s(input, "path")));
     }
 }
 
@@ -946,7 +996,7 @@ fn shell_command_creates_commit(command: &str, depth: usize) -> bool {
     }
     let mut segments = Vec::new();
     let mut chars = command.chars().peekable();
-    scan_shell(&mut chars, false, &mut segments, 0);
+    scan_shell(&mut chars, false, &mut segments, 0, false);
     segments
         .iter()
         .any(|segment| segment_creates_commit(segment, depth))
@@ -1042,6 +1092,7 @@ fn scan_shell(
     stop_on_rparen: bool,
     segments: &mut Vec<Vec<String>>,
     nest: usize,
+    mark_outputs: bool,
 ) {
     let mut tokens = Vec::new();
     let mut token = String::new();
@@ -1069,7 +1120,7 @@ fn scan_shell(
                 flush_token(&mut token, &mut active, &mut tokens);
                 flush_segment(&mut tokens, segments);
                 if nest < 8 {
-                    scan_shell(chars, true, segments, nest + 1);
+                    scan_shell(chars, true, segments, nest + 1, mark_outputs);
                 }
             }
             '(' | ')' => {
@@ -1080,7 +1131,7 @@ fn scan_shell(
                 chars.next();
                 active = true;
                 if nest < 8 {
-                    scan_shell(chars, true, segments, nest + 1);
+                    scan_shell(chars, true, segments, nest + 1, mark_outputs);
                 }
             }
             '`' => {
@@ -1088,7 +1139,7 @@ fn scan_shell(
                 let inner = read_backtick(chars);
                 if nest < 8 {
                     let mut sub = inner.chars().peekable();
-                    scan_shell(&mut sub, false, segments, nest + 1);
+                    scan_shell(&mut sub, false, segments, nest + 1, mark_outputs);
                 }
             }
             '\'' => {
@@ -1115,14 +1166,14 @@ fn scan_shell(
                         '$' if chars.peek() == Some(&'(') => {
                             chars.next();
                             if nest < 8 {
-                                scan_shell(chars, true, segments, nest + 1);
+                                scan_shell(chars, true, segments, nest + 1, mark_outputs);
                             }
                         }
                         '`' => {
                             let inner = read_backtick(chars);
                             if nest < 8 {
                                 let mut sub = inner.chars().peekable();
-                                scan_shell(&mut sub, false, segments, nest + 1);
+                                scan_shell(&mut sub, false, segments, nest + 1, mark_outputs);
                             }
                         }
                         other => token.push(other),
@@ -1167,6 +1218,9 @@ fn scan_shell(
                     active = false;
                 } else {
                     flush_token(&mut token, &mut active, &mut tokens);
+                }
+                if mark_outputs && chars.peek() != Some(&'&') {
+                    tokens.push(">".to_owned());
                 }
                 if chars.peek() == Some(&'&') {
                     chars.next();
@@ -1472,6 +1526,134 @@ fn extract_commit_shas(text: &str) -> Vec<String> {
     out
 }
 
+fn skill_name(path: &str) -> Option<&str> {
+    let mut parts = path.rsplit(['/', '\\']);
+    if parts.next()? != "SKILL.md" {
+        return None;
+    }
+    parts
+        .next()
+        .filter(|name| !matches!(*name, "" | "." | ".." | "~"))
+}
+
+fn shell_skill_paths(command: &Value, paths: &mut Vec<String>, depth: usize) {
+    if depth > 4 {
+        return;
+    }
+    let mut segments = Vec::new();
+    match command {
+        Value::Object(_) => {
+            if let Some(cmd) = [
+                "command",
+                "cmd",
+                "CommandLine",
+                "command_line",
+                "script",
+                "action",
+            ]
+            .iter()
+            .find_map(|key| command.get(key))
+            {
+                shell_skill_paths(cmd, paths, depth + 1);
+            }
+            return;
+        }
+        Value::Array(argv) => segments.push(
+            argv.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+        ),
+        Value::String(cmd) => {
+            let decoded = decode_json_string(cmd);
+            scan_shell(
+                &mut decoded.chars().peekable(),
+                false,
+                &mut segments,
+                0,
+                true,
+            )
+        }
+        _ => return,
+    }
+    for segment in segments {
+        let Some((tool, args)) = segment.split_first() else {
+            continue;
+        };
+        let name = command_basename(tool).to_ascii_lowercase();
+        if matches!(name.as_str(), "sh" | "bash" | "zsh" | "pwsh" | "powershell") {
+            if let Some(cmd) = args
+                .windows(2)
+                .find(|w| matches!(w[0].as_str(), "-c" | "-lc" | "-Command"))
+            {
+                shell_skill_paths(&Value::String(cmd[1].clone()), paths, depth + 1);
+            }
+            continue;
+        }
+        if !matches!(
+            name.as_str(),
+            "cat" | "sed" | "head" | "tail" | "bat" | "less" | "open" | "read_text" | "get-content"
+        ) || (name == "sed"
+            && args
+                .iter()
+                .any(|arg| arg.starts_with("-i") || arg.starts_with("--in-place")))
+        {
+            continue;
+        }
+        for (i, path) in args.iter().enumerate() {
+            if !path.starts_with('-')
+                && !path.contains('=')
+                && skill_name(path).is_some()
+                && (i == 0 || args[i - 1] != ">")
+            {
+                paths.push(path.clone());
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct ToolEvidence {
+    creates_commit: bool,
+    reads: Vec<String>,
+    shell: bool,
+}
+
+impl ToolEvidence {
+    fn new(name: &str, raw: &str) -> Self {
+        let exec = name.eq_ignore_ascii_case("exec");
+        let mut evidence = Self {
+            creates_commit: shell_tool_commits(name, raw),
+            shell: exec || is_shell_tool(name),
+            reads: Vec::new(),
+        };
+        if !raw.contains("SKILL.md") {
+            return evidence;
+        }
+        let input = serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_owned()));
+        if evidence.shell {
+            let command = if exec
+                && let Some(script) = input.as_str()
+                && let Some(cmd) = crate::evidence::exec_command(script)
+            {
+                Value::String(cmd)
+            } else {
+                input
+            };
+            shell_skill_paths(&command, &mut evidence.reads, 0);
+        } else {
+            let mut files = Vec::new();
+            input_files(name, &input, &mut files);
+            evidence
+                .reads
+                .extend(files.into_iter().filter_map(|(path, op)| {
+                    (op == "read" && skill_name(&path).is_some()).then_some(path)
+                }));
+        }
+        evidence
+    }
+}
+
 struct SessionWriter<'a> {
     tx: &'a Connection,
     host: &'a str,
@@ -1486,21 +1668,30 @@ struct SessionWriter<'a> {
     seq: i64,
     append: bool,
     unparsed_deliveries: i64,
-    commit_tool_calls: HashMap<String, bool>,
+    tool_calls: HashMap<String, ToolEvidence>,
+    pending_ag_calls: VecDeque<String>,
+}
+
+fn ag_step_prefix(id: &str) -> Option<&str> {
+    id.split_once(':').map(|(step, _)| step)
 }
 
 impl SessionWriter<'_> {
-    fn is_commit_tool_call(&mut self, call_id: &str) -> Result<bool> {
-        if let Some(&creates_commit) = self.commit_tool_calls.get(call_id) {
-            return Ok(creates_commit);
+    fn tool_evidence(&mut self, call_id: &str) -> Result<ToolEvidence> {
+        if let Some(call) = self.tool_calls.get_mut(call_id) {
+            return Ok(ToolEvidence {
+                creates_commit: call.creates_commit,
+                shell: call.shell,
+                reads: std::mem::take(&mut call.reads),
+            });
         }
         if !self.append {
-            return Ok(false);
+            return Ok(ToolEvidence::default());
         }
-        let found: Option<(Option<String>, Option<String>)> = self
+        let found: Option<(String, String)> = self
             .tx
             .prepare_cached(
-                "SELECT tool_name,tool_input FROM events
+                "SELECT coalesce(tool_name,''),coalesce(tool_input,'') FROM events
                  WHERE session_id=?1 AND host=?2 AND tool_use_id=?3 AND role='tool_use'
                  ORDER BY seq DESC LIMIT 1",
             )?
@@ -1508,12 +1699,114 @@ impl SessionWriter<'_> {
                 Ok((row.get(0)?, row.get(1)?))
             })
             .optional()?;
-        let creates_commit = found
-            .and_then(|(name, input)| name.zip(input))
-            .is_some_and(|(name, input)| shell_tool_commits(&name, &input));
-        self.commit_tool_calls
-            .insert(call_id.to_owned(), creates_commit);
-        Ok(creates_commit)
+        let mut call = found
+            .map(|(name, input)| ToolEvidence::new(&name, &input))
+            .unwrap_or_default();
+        if !call.reads.is_empty()
+            && self
+                .tx
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM events e JOIN session_skills k USING(event_key)
+             WHERE e.session_id=?1 AND e.host=?2 AND e.tool_use_id=?3 AND e.role='tool_result'
+             AND k.source IN ('file_read','shell_read'))",
+                )?
+                .query_row(params![self.session_id, self.host, call_id], |row| {
+                    row.get::<_, bool>(0)
+                })?
+        {
+            call.reads.clear();
+        }
+        self.tool_calls.insert(
+            call_id.to_owned(),
+            ToolEvidence {
+                creates_commit: call.creates_commit,
+                ..Default::default()
+            },
+        );
+        Ok(call)
+    }
+
+    fn next_pending_ag_call(&mut self) -> Result<Option<String>> {
+        if let Some(id) = self.pending_ag_calls.pop_front() {
+            return Ok(Some(id));
+        }
+        if !self.append {
+            return Ok(None);
+        }
+        let latest: Option<String> = self
+            .tx
+            .prepare_cached(
+                "SELECT e.tool_use_id FROM events e
+                 WHERE e.session_id=?1 AND e.host=?2 AND e.role='tool_use'
+                   AND e.tool_use_id IS NOT NULL AND e.tool_use_id <> ''
+                   AND e.seq < ?3
+                   AND NOT EXISTS (
+                       SELECT 1 FROM events p
+                       WHERE p.session_id=e.session_id AND p.host=e.host
+                         AND p.role='prompt' AND p.seq > e.seq AND p.seq < ?3
+                   )
+                 ORDER BY e.seq DESC LIMIT 1",
+            )?
+            .query_row(params![self.session_id, self.host, self.seq], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        let Some(latest_id) = latest else {
+            return Ok(None);
+        };
+        let found: Option<String> = if let Some(step) = ag_step_prefix(&latest_id) {
+            let prefix = format!("{step}:");
+            self.tx
+                .prepare_cached(
+                    "SELECT e.tool_use_id FROM events e
+                     WHERE e.session_id=?1 AND e.host=?2 AND e.role='tool_use'
+                       AND e.seq < ?3
+                       AND substr(e.tool_use_id, 1, length(?4)) = ?4
+                       AND NOT EXISTS (
+                           SELECT 1 FROM events r
+                           WHERE r.session_id=e.session_id AND r.host=e.host
+                             AND r.role='tool_result' AND r.tool_use_id=e.tool_use_id
+                       )
+                     ORDER BY e.seq ASC LIMIT 1",
+                )?
+                .query_row(
+                    params![self.session_id, self.host, self.seq, prefix],
+                    |row| row.get(0),
+                )
+                .optional()?
+        } else {
+            self.tx
+                .prepare_cached(
+                    "SELECT e.tool_use_id FROM events e
+                     WHERE e.session_id=?1 AND e.host=?2 AND e.role='tool_use'
+                       AND e.tool_use_id=?3
+                       AND NOT EXISTS (
+                           SELECT 1 FROM events r
+                           WHERE r.session_id=e.session_id AND r.host=e.host
+                             AND r.role='tool_result' AND r.tool_use_id=e.tool_use_id
+                       )
+                     LIMIT 1",
+                )?
+                .query_row(params![self.session_id, self.host, latest_id], |row| {
+                    row.get(0)
+                })
+                .optional()?
+        };
+        Ok(found)
+    }
+
+    fn record_skill(&self, key: &str, skill: &str, path: &str, source: &str) -> Result<()> {
+        self.tx
+            .prepare_cached("INSERT OR IGNORE INTO session_skills VALUES(?,?,?,?,?,?)")?
+            .execute(params![
+                key,
+                self.session_id,
+                self.scope,
+                skill,
+                path,
+                source
+            ])?;
+        Ok(())
     }
 
     fn call_has_commit(&self, call_id: &str, sha: &str) -> Result<bool> {
@@ -1535,6 +1828,7 @@ impl SessionWriter<'_> {
     }
 
     fn record(&mut self, mut event: Event, native: &str, block: usize) -> Result<()> {
+        let adapter_skills = event.skills.len();
         input_evidence(&mut event);
         let key = event_key(self.harness, self.source_key, native, block);
         let role = match event.role.as_str() {
@@ -1548,7 +1842,18 @@ impl SessionWriter<'_> {
             role
         };
         let ts = event.ts.map(iso).unwrap_or_else(|| self.started.to_owned());
-        let call_id = event.tool_use_id.or(event.id);
+        let mut call_id = event.tool_use_id.or(event.id);
+        if self.harness == "antigravity" {
+            if role == "prompt" {
+                self.pending_ag_calls.clear();
+            } else if role == "tool_result" {
+                if call_id.is_none() {
+                    call_id = self.next_pending_ag_call()?;
+                } else if let Some(id) = call_id.as_deref() {
+                    self.pending_ag_calls.retain(|pending| pending != id);
+                }
+            }
+        }
         let tool_input = event.input.as_ref().map(value_text);
         let inserted = self.tx.prepare_cached(
             "INSERT INTO events(event_key,session_id,host,seq,ts,role,kind,tool_name,tool_use_id,is_error,exit_code,duration_ms,model,phase,text,tool_input,blob_omitted,scope)
@@ -1565,28 +1870,38 @@ impl SessionWriter<'_> {
         if role == "tool_use"
             && let Some(id) = call_id.as_deref().filter(|id| !id.is_empty())
         {
-            let creates_commit = event
+            let evidence = event
                 .name
                 .as_deref()
                 .zip(tool_input.as_deref())
-                .is_some_and(|(name, input)| shell_tool_commits(name, input));
-            self.commit_tool_calls.insert(id.to_owned(), creates_commit);
+                .map(|(name, input)| ToolEvidence::new(name, input))
+                .unwrap_or_default();
+            self.tool_calls.insert(id.to_owned(), evidence);
+            if self.harness == "antigravity" {
+                if let Some(step) = ag_step_prefix(id)
+                    && self
+                        .pending_ag_calls
+                        .front()
+                        .and_then(|first| ag_step_prefix(first))
+                        != Some(step)
+                {
+                    self.pending_ag_calls.clear();
+                }
+                self.pending_ag_calls.push_back(id.to_owned());
+            }
         }
         for (path, op) in event.files {
             self.tx
                 .prepare_cached("INSERT OR IGNORE INTO session_files VALUES(?,?,?,?,?)")?
                 .execute(params![key, self.session_id, self.scope, path, op])?;
         }
-        for (skill, path) in event.skills {
-            self.tx
-                .prepare_cached("INSERT OR IGNORE INTO session_skills VALUES(?,?,?,?,?)")?
-                .execute(params![
-                    key,
-                    self.session_id,
-                    self.scope,
-                    skill,
-                    path.unwrap_or_default()
-                ])?;
+        for (index, (skill, path)) in event.skills.into_iter().enumerate() {
+            let source = if index < adapter_skills {
+                "adapter"
+            } else {
+                "tool"
+            };
+            self.record_skill(&key, &skill, path.as_deref().unwrap_or_default(), source)?;
         }
         let mut git_sha = None;
         if let Some(git) = &event.git
@@ -1611,8 +1926,21 @@ impl SessionWriter<'_> {
             && !event.incomplete
             && event.exit_code.unwrap_or(0) == 0
             && let Some(id) = call_id.as_deref().filter(|id| !id.is_empty())
-            && self.is_commit_tool_call(id)?
         {
+            let evidence = self.tool_evidence(id)?;
+            let source = if evidence.shell {
+                "shell_read"
+            } else {
+                "file_read"
+            };
+            for path in evidence.reads {
+                if let Some(skill) = skill_name(&path) {
+                    self.record_skill(&key, skill, &path, source)?;
+                }
+            }
+            if !evidence.creates_commit {
+                return Ok(());
+            }
             for sha in extract_commit_shas(&event.text) {
                 if git_sha.as_deref().is_some_and(|full| {
                     full == sha || (matches!(full.len(), 40 | 64) && full.starts_with(&sha))
@@ -2873,7 +3201,8 @@ fn write_session(
         seq,
         append,
         unparsed_deliveries: 0,
-        commit_tool_calls: HashMap::new(),
+        tool_calls: HashMap::new(),
+        pending_ag_calls: VecDeque::new(),
     };
     let mut mark = Watermark {
         mode: mode.into(),
@@ -3766,7 +4095,7 @@ pub fn sync(ctx: &Context, db: Option<&Path>, config: Option<&Path>, full: bool)
         );
         if canonical.metadata()?.len() != 0 {
             let con = crate::sql_query::readonly_with_timeout(&canonical, SYNC_BUSY_TIMEOUT)?;
-            if has_store_objects(&con)? {
+            if has_store_objects(&con)? && schema_version(&con)? != "1" {
                 check_schema(&con)?;
             }
         }
@@ -3963,6 +4292,46 @@ mod tests {
             event_key("claude", "home", "abc", 0),
             "5e58009a9116c4aa1285417b2bca4e53"
         );
+    }
+
+    #[test]
+    fn shell_skill_reads_require_a_read_command_and_input_path() {
+        for cmd in [
+            "cat skills/sample/SKILL.md",
+            "sed -n '1,4p' skills/sample/SKILL.md",
+            "head -10 skills/sample/SKILL.md",
+            "tail skills/sample/SKILL.md | less",
+            "bat skills/sample/SKILL.md",
+            "less skills/sample/SKILL.md",
+            "open skills/sample/SKILL.md",
+            "read_text skills/sample/SKILL.md",
+            "Get-Content -LiteralPath 'skills/sample/SKILL.md'",
+            r#"{"command":["sh","-lc","cat skills/sample/SKILL.md"]}"#,
+        ] {
+            assert_eq!(
+                ToolEvidence::new("exec", cmd).reads,
+                ["skills/sample/SKILL.md"],
+                "{cmd}"
+            );
+        }
+        for cmd in [
+            "git diff",
+            "test -f",
+            "ls",
+            "rm",
+            "echo cat",
+            "cat >",
+            "cat source >>",
+            "sed -i 's/old/new/'",
+            "touch",
+            "printf 'text' >",
+        ] {
+            let input = format!("{cmd} skills/sample/SKILL.md");
+            assert!(
+                ToolEvidence::new("Bash", &input).reads.is_empty(),
+                "{input}"
+            );
+        }
     }
 
     #[test]
