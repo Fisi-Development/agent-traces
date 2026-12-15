@@ -323,6 +323,135 @@ fn skill_reads_require_success_across_sync_and_export_provenance() {
 }
 
 #[test]
+fn schema_replay_defers_only_unchanged_sources() {
+    let fixture = Fixture::new();
+    let baseline = Fixture::new();
+    let rows = codex_records();
+    for store in [&fixture, &baseline] {
+        for name in ["first", "second"] {
+            lines(
+                &store.path(&format!(".claude/projects/sample/{name}.jsonl")),
+                &[
+                    json!({"type":"user","uuid":"u1","timestamp":"2026-12-06T21:00:00Z","cwd":"/work/sample","message":{"content":"read"}}),
+                    json!({"type":"assistant","uuid":"a1","timestamp":"2026-12-06T21:00:01Z","message":{"content":[
+                        {"type":"tool_use","id":"load","name":"Skill","input":{"skill":name}}]}}),
+                ],
+                false,
+            );
+        }
+        lines(&store.path(ROLLOUT), &rows[..2], false);
+        assert_eq!(store.sync()["changed"], 3);
+    }
+    let con = fixture.db();
+    con.execute_batch(
+        "DELETE FROM session_skills;
+        ALTER TABLE session_skills DROP COLUMN source;
+        UPDATE meta SET value='1' WHERE key='schema_version';",
+    )
+    .unwrap();
+    for store in [&fixture, &baseline] {
+        lines(&store.path(ROLLOUT), &rows[2..], true);
+    }
+    let replay_count = || {
+        con.query_row(
+            "SELECT count(*) FROM watermarks WHERE mode='replay'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    let limited: Value =
+        serde_json::from_str(&fixture.ok(&["sync-db", "--replay-budget-secs", "0"])).unwrap();
+    assert_eq!(limited["coverage"]["claude"]["replay_pending"], 2);
+    assert_eq!(limited["coverage"]["claude"]["status"], "read");
+    assert_eq!(limited["changed"], 1);
+    assert_eq!(replay_count(), 2);
+    assert_eq!(matches(&con, "oldindexword"), 1);
+    assert!(skill_rows(&con).is_empty());
+    let drained = fixture.sync();
+    assert_eq!(drained["changed"], 2);
+    assert!(
+        drained["coverage"]["claude"]
+            .get("replay_pending")
+            .is_none()
+    );
+    assert_eq!(replay_count(), 0);
+    baseline.sync();
+    let expected = skill_rows(&baseline.db());
+    assert_eq!(expected, ["first:tool", "second:tool"]);
+    assert_eq!(skill_rows(&con), expected);
+    assert_eq!(fixture.sync()["changed"], 0);
+    con.execute("UPDATE watermarks SET mode='replay'", [])
+        .unwrap();
+    let full: Value =
+        serde_json::from_str(&fixture.ok(&["sync-db", "--full", "--replay-budget-secs", "0"]))
+            .unwrap();
+    assert_eq!(full["changed"], 3);
+    assert_eq!(replay_count(), 0);
+}
+
+#[test]
+fn schema_replay_defers_unchanged_compressed_sources() {
+    use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+    let fixture = Fixture::new();
+    let plain = fixture.path(ROLLOUT);
+    lines(&plain, &codex_records(), false);
+    let zst = PathBuf::from(format!("{}.zst", plain.display()));
+    fs::write(
+        &zst,
+        compress_to_vec(&fs::read(&plain).unwrap()[..], CompressionLevel::Fastest),
+    )
+    .unwrap();
+    fs::remove_file(&plain).unwrap();
+    assert_eq!(fixture.sync()["changed"], 1);
+    let con = fixture.db();
+    let marks = || {
+        con.query_row(
+            "SELECT w.mode, w.byte_offset, s.size, s.mtime_ns, s.ino, s.ctime_ns, s.stat_skip_ok
+             FROM watermarks w JOIN source_stats s USING(source_key)",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    let synced = marks();
+    assert_eq!(synced.0, "compressed");
+    assert_ne!(synced.1, synced.2);
+    con.execute_batch(
+        "ALTER TABLE session_skills DROP COLUMN source;
+        UPDATE meta SET value='1' WHERE key='schema_version';",
+    )
+    .unwrap();
+    let limited: Value =
+        serde_json::from_str(&fixture.ok(&["sync-db", "--replay-budget-secs", "0"])).unwrap();
+    assert_eq!(limited["coverage"]["codex"]["replay_pending"], 1);
+    assert_eq!(limited["changed"], 0);
+    let deferred = marks();
+    assert_eq!(deferred.0, "replay");
+    assert_eq!(
+        (
+            deferred.1, deferred.2, deferred.3, deferred.4, deferred.5, deferred.6
+        ),
+        (synced.1, synced.2, synced.3, synced.4, synced.5, synced.6)
+    );
+    let drained = fixture.sync();
+    assert_eq!(drained["changed"], 1);
+    assert!(drained["coverage"]["codex"].get("replay_pending").is_none());
+    assert_eq!(marks().0, "compressed");
+    assert_eq!(fixture.sync()["changed"], 0);
+}
+
+#[test]
 fn codex_split_parse_every_boundary_and_rewrite() {
     let records = codex_records();
     let full = Fixture::new();

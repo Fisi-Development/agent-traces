@@ -149,7 +149,7 @@ time is the whole-second difference between the session row's start and update.
 
 ## Normalized database
 
-`sync-db` writes scrubbed session metadata, events and their file, commit and skill references to `traces.sqlite` in the CLI cache. `--db PATH` selects another database. The first sync upgrades a version 1 store to version 2 and replays available transcripts to recover skill loads. JSONL sources resume from a byte offset plus a SHA-256 of the preceding 4 KiB. A changed tail or changed mutable SQLite session replaces that source's rows in a transaction. T3 contributes thread metadata and relationships. Provider stores supply the transcript text.
+`sync-db` writes scrubbed session metadata, events and their file, commit and skill references to `traces.sqlite` in the CLI cache. `--db PATH` selects another database. The first sync upgrades a version 1 store to version 2 and starts replaying available transcripts to recover skill loads. `--replay-budget-secs` limits replay per run (default 900 s). Once the budget expires, `sync-db` defers unchanged sources to later runs and reports their count as `replay_pending` per harness. New and changed sources still sync. `--full` ignores the budget. JSONL sources resume from a byte offset plus a SHA-256 of the preceding 4 KiB. A changed tail or changed mutable SQLite session replaces that source's rows in a transaction. T3 contributes thread metadata and relationships. Provider stores supply the transcript text.
 
 The `source` column in `session_skills` distinguishes explicit skill calls (`tool`), adapter metadata (`adapter`), direct reads of a skill’s `SKILL.md` (`file_read`) and shell reads (`shell_read`). Reads attach to the successful result event. Explicit skill calls attach to the call event.
 

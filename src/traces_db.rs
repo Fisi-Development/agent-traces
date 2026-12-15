@@ -23,7 +23,7 @@ use std::{
     path::{Path, PathBuf},
     str::Chars,
     sync::LazyLock,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub const SCHEMA_VERSION: u32 = 2;
@@ -2519,6 +2519,12 @@ struct PendingStat {
     new_stat: SourceStat,
 }
 
+struct ReplayBudget {
+    started: Instant,
+    limit: Duration,
+    pending: usize,
+}
+
 enum FastDecision {
     Skip(Option<Box<PendingStat>>),
     NeedsWrite { force_full: bool },
@@ -2586,6 +2592,7 @@ fn check_fast_skip(
     host: &str,
     scope: &str,
     full: bool,
+    replay: &mut ReplayBudget,
     had_diag: bool,
     row_stamp: Option<FileStamp>,
 ) -> Result<FastDecision> {
@@ -2654,21 +2661,36 @@ fn check_fast_skip(
     };
     let started_at = parse_ts(&row["started"]).map(iso);
     let scope_changed = old_mark.scope != scope || old_mark.started_at != started_at;
+    let defer = old_mark.mode == "replay" && replay.started.elapsed() >= replay.limit;
     if scope_changed
-        || old_mark.mode != mode
+        || (old_mark.mode != mode && !defer)
         || !revision_matches(&old_mark.version, revision, harness)
         || !version_matches(&old_mark.version, revision, &base_version, harness)
     {
         return Ok(FastDecision::NeedsWrite { force_full: false });
     }
+    let mut skip = |pending| {
+        if defer {
+            replay.pending += 1;
+            FastDecision::Skip(None)
+        } else {
+            FastDecision::Skip(pending)
+        }
+    };
     if mode == "sqlite" || mode == "metadata" {
         return Ok(if old_mark.tail.is_empty() {
-            FastDecision::Skip(None)
+            skip(None)
         } else {
             FastDecision::NeedsWrite { force_full: false }
         });
     }
     let stamp_size_i64 = i64::try_from(stamp.size)?;
+    if defer
+        && mode == "jsonl"
+        && (old_mark.offset != stamp.size || stat.is_none_or(|s| s.size != stamp_size_i64))
+    {
+        return Ok(FastDecision::NeedsWrite { force_full: false });
+    }
     if mode == "compressed" {
         if stat.is_some_and(|s| {
             stamp_matches_clean(
@@ -2677,7 +2699,7 @@ fn check_fast_skip(
                 cache.racy_cutoff_ns,
             )
         }) {
-            return Ok(FastDecision::Skip(None));
+            return Ok(skip(None));
         }
         if stamp_changed_at_same_size(&stamp, stat) || identity_changed(&stamp, stat) {
             return Ok(FastDecision::NeedsWrite { force_full: false });
@@ -2707,7 +2729,7 @@ fn check_fast_skip(
                     new_stat,
                 })
             });
-            return Ok(FastDecision::Skip(pending));
+            return Ok(skip(pending));
         }
         return Ok(FastDecision::NeedsWrite { force_full: false });
     }
@@ -2727,7 +2749,9 @@ fn check_fast_skip(
     } else {
         FullState::None
     };
-    if matches!(full_state, FullState::Replaced) {
+    if matches!(full_state, FullState::Replaced)
+        || (defer && matches!(full_state, FullState::Appended(_)))
+    {
         return Ok(FastDecision::NeedsWrite { force_full: false });
     }
     if stat_first
@@ -2799,7 +2823,7 @@ fn check_fast_skip(
                 new_stat,
             })
         });
-        return Ok(FastDecision::Skip(pending));
+        return Ok(skip(pending));
     }
     let mut file = File::open(transcript.as_ref().unwrap())?;
     let meta = file.metadata()?;
@@ -2841,7 +2865,7 @@ fn check_fast_skip(
                     new_stat,
                 })
             });
-            Ok(FastDecision::Skip(pending))
+            Ok(skip(pending))
         }
         FullState::Unchanged {
             stamp: fstamp,
@@ -2872,7 +2896,7 @@ fn check_fast_skip(
                     new_stat,
                 })
             });
-            Ok(FastDecision::Skip(pending))
+            Ok(skip(pending))
         }
         FullState::Appended(_) => Ok(FastDecision::Skip(None)),
         FullState::Replaced => Ok(FastDecision::NeedsWrite { force_full: false }),
@@ -3849,6 +3873,7 @@ fn sync_claude(
     config: &ScopeConfig,
     machine: &str,
     full: bool,
+    replay: &mut ReplayBudget,
     pending_stats: &mut Vec<PendingStat>,
     scanned: &mut usize,
     counts: &mut (usize, usize),
@@ -3891,7 +3916,7 @@ fn sync_claude(
             continue;
         };
         match check_fast_skip(
-            ctx, con, cache, "claude", &row, machine, scope, full, had_diag, row_stamp,
+            ctx, con, cache, "claude", &row, machine, scope, full, replay, had_diag, row_stamp,
         ) {
             Ok(FastDecision::Skip(stat)) => {
                 if let Some(pending) = stat {
@@ -3955,6 +3980,7 @@ fn sync_antigravity(
     config: &ScopeConfig,
     machine: &str,
     full: bool,
+    replay: &mut ReplayBudget,
     pending_stats: &mut Vec<PendingStat>,
     scanned: &mut usize,
     counts: &mut (usize, usize),
@@ -4005,6 +4031,7 @@ fn sync_antigravity(
             machine,
             scope,
             full,
+            replay,
             had_diag,
             row_stamp,
         ) {
@@ -4075,7 +4102,14 @@ fn sync_antigravity(
     Ok(seen)
 }
 
-pub fn sync(ctx: &Context, db: Option<&Path>, config: Option<&Path>, full: bool) -> Result<Value> {
+pub fn sync(
+    ctx: &Context,
+    db: Option<&Path>,
+    config: Option<&Path>,
+    full: bool,
+    replay_budget_secs: u64,
+) -> Result<Value> {
+    let started = Instant::now();
     let config = ScopeConfig::load(ctx, config)?;
     let db = path(ctx, db);
     ensure!(
@@ -4112,6 +4146,11 @@ pub fn sync(ctx: &Context, db: Option<&Path>, config: Option<&Path>, full: bool)
         let harness = adapter.name();
         let diagnostics_start = ctx.diagnostics.borrow().len();
         let mut counts = (changed, 0usize);
+        let mut replay = ReplayBudget {
+            started,
+            limit: Duration::from_secs(replay_budget_secs),
+            pending: 0,
+        };
         let seen = if harness == "claude" {
             sync_claude(
                 ctx,
@@ -4121,6 +4160,7 @@ pub fn sync(ctx: &Context, db: Option<&Path>, config: Option<&Path>, full: bool)
                 &config,
                 &machine,
                 full,
+                &mut replay,
                 &mut pending_stats,
                 &mut scanned,
                 &mut counts,
@@ -4134,6 +4174,7 @@ pub fn sync(ctx: &Context, db: Option<&Path>, config: Option<&Path>, full: bool)
                 &config,
                 &machine,
                 full,
+                &mut replay,
                 &mut pending_stats,
                 &mut scanned,
                 &mut counts,
@@ -4163,7 +4204,17 @@ pub fn sync(ctx: &Context, db: Option<&Path>, config: Option<&Path>, full: bool)
                 }
                 let scope = config.classify(&rows[idx]);
                 match check_fast_skip(
-                    ctx, &con, &cache, harness, &rows[idx], &machine, scope, full, false, None,
+                    ctx,
+                    &con,
+                    &cache,
+                    harness,
+                    &rows[idx],
+                    &machine,
+                    scope,
+                    full,
+                    &mut replay,
+                    false,
+                    None,
                 ) {
                     Ok(FastDecision::Skip(stat)) => {
                         if let Some(pending) = stat {
@@ -4240,6 +4291,9 @@ pub fn sync(ctx: &Context, db: Option<&Path>, config: Option<&Path>, full: bool)
         let mut stats = json!({"status":status,"sessions":seen.len(),"failed":failed});
         if harness == "claude" {
             stats["unparsed_deliveries"] = json!(gaps);
+        }
+        if replay.pending > 0 {
+            stats["replay_pending"] = json!(replay.pending);
         }
         coverage.insert(harness, stats);
     }

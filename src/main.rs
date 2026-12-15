@@ -82,6 +82,8 @@ enum Command {
     Where,
     /// Refresh the local normalized trace database
     SyncDb {
+        #[arg(long, default_value_t = 900, value_name = "N")]
+        replay_budget_secs: u64,
         #[arg(long)]
         full: bool,
         #[arg(long)]
@@ -651,12 +653,18 @@ fn execute_with_writers(
 ) -> Result<CommandOutput> {
     match cmd {
         Command::SyncDb {
+            replay_budget_secs,
             full,
             db,
             scope_config,
         } => {
-            let result =
-                agent_traces::traces_db::sync(ctx, db.as_deref(), scope_config.as_deref(), *full)?;
+            let result = agent_traces::traces_db::sync(
+                ctx,
+                db.as_deref(),
+                scope_config.as_deref(),
+                *full,
+                *replay_budget_secs,
+            )?;
             Ok(CommandOutput {
                 stdout: format!("{}\n", serde_json::to_string(&result)?),
                 ..Default::default()
