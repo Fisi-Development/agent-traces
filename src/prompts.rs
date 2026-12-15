@@ -17,9 +17,18 @@ fn machine_prefix(text: &str) -> bool {
         "Delegated task ",
         "<command-",
         "Base directory for this skill",
+        "[T3 Code: the agent in T3 thread ",
     ]
     .iter()
     .any(|prefix| text.trim_start().starts_with(prefix))
+        || t3_pull_request_watch(text)
+}
+
+fn t3_pull_request_watch(text: &str) -> bool {
+    let first = text.trim_start().lines().next().unwrap_or("");
+    (first.starts_with("Update on pull request #") || first.starts_with("Pull request #"))
+        && (first.contains("which T3 Code is watching for you")
+            || first.contains("so T3 Code stopped watching it"))
 }
 
 // agent-guard runs its LLM classifier from this directory. On Windows it goes through the Codex

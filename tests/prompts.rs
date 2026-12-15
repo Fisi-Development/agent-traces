@@ -292,6 +292,9 @@ fn prefixes_redaction_unicode_and_resumed_session_window() {
         "Delegated task job",
         "<command-name>test</command-name>",
         "Base directory for this skill: test",
+        "[T3 Code: the agent in T3 thread \"thread\" sent this message, not the user.]\n\njob",
+        "Update on pull request #1 (https://example.invalid/pr/1), which T3 Code is watching for you:\n- 1 new comment",
+        "Pull request #2 (https://example.invalid/pr/2) was merged into main, so T3 Code stopped watching it.",
         "This session is being continued from a previous conversation",
     ] {
         records.push(json!({"type":"user","timestamp":TIME,"message":{"content":text}}));
@@ -300,7 +303,7 @@ fn prefixes_redaction_unicode_and_resumed_session_window() {
     jsonl(&path, records);
     let rows = run(dir.path(), &["--since", TIME]);
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["turn"], 9);
+    assert_eq!(rows[0]["turn"], 12);
     assert_eq!(rows[0]["text"], "é🙂 typed <redacted>");
     assert_eq!(rows[0]["chars"], 38);
     let clipped = run(dir.path(), &["--since", TIME, "--max-chars", "3"]);
@@ -309,7 +312,7 @@ fn prefixes_redaction_unicode_and_resumed_session_window() {
         run(dir.path(), &["--since", TIME, "--max-chars", "0"])[0]["text"],
         ""
     );
-    assert_eq!(run(dir.path(), &["--include-machine"]).len(), 10);
+    assert_eq!(run(dir.path(), &["--include-machine"]).len(), 13);
     assert!(run(dir.path(), &["--cwd", "another"]).is_empty());
     assert!(run(dir.path(), &["--until", "2026-10-01"]).is_empty());
 }
