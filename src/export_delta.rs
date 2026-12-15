@@ -273,6 +273,12 @@ fn batch(
         if kind == "tool_use" && text.is_empty() {
             text = tool_input.clone().unwrap_or_default();
         }
+        if kind == "item_completed"
+            && metadata["harness"] == "codex"
+            && let Some(command) = tool_input.as_deref().filter(|s| !s.is_empty())
+        {
+            text = format!("Command: {command}\nOutput:\n{text}");
+        }
         let ev_files = files.remove(&key).unwrap_or_default();
         let ev_commits = commits.remove(&key).unwrap_or_default();
         let ev_skills = skills.remove(&key).unwrap_or_default();

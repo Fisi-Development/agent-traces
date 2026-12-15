@@ -2581,3 +2581,51 @@ fn sync_db_initializes_a_store_another_writer_switched_to_wal_before_its_schema(
         .unwrap();
     assert_eq!(version, "1");
 }
+
+#[test]
+fn codex_replay_exports_native_command_with_unchanged_output() {
+    let fixture = Fixture::new();
+    let mut rows = codex_records();
+    rows[2]["payload"]["item"]["command"] =
+        json!(["sh", "-c", "echo native_marker credential=aliasTest-12345"]);
+    lines(&fixture.path(ROLLOUT), &rows, false);
+    fixture.sync();
+    let cursor = fixture.path("cursor.json");
+    let export = ["export-delta", "--cursor", cursor.to_str().unwrap()];
+    fixture.ok(&export);
+    fixture
+        .db()
+        .execute(
+            "UPDATE events SET tool_input=NULL WHERE kind='item_completed'",
+            [],
+        )
+        .unwrap();
+    fixture.ok(&["sync-db", "--full"]);
+    let result = fixture.ok(&export);
+    assert!(!result.contains("aliasTest-12345"));
+    let ops: Vec<Value> = result
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let replacement = ops.iter().find(|op| op["op"] == "events_replace").unwrap();
+    let hit = replacement["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "item_completed")
+        .unwrap();
+    let text = hit["text"].as_str().unwrap();
+    assert!(text.contains("native_marker"), "{hit}");
+    assert!(text.ends_with("Output:\noldindexword"));
+    assert!(text.contains("REDACTED"));
+    assert_eq!(fixture.sync()["changed"], 0);
+    let output: String = fixture
+        .db()
+        .query_row(
+            "SELECT text FROM events WHERE kind='item_completed'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(output, "oldindexword");
+}

@@ -807,6 +807,19 @@ pub(crate) fn completed_event(record: &Value) -> Option<Event> {
         parse_ts(&record["timestamp"]),
     );
     event.completed = true;
+    if matches!(
+        kind,
+        "CommandExecution" | "command_execution" | "commandExecution"
+    ) {
+        event.input = item
+            .get("command")
+            .filter(|command| match command {
+                Value::String(s) => !s.is_empty(),
+                Value::Array(args) => !args.is_empty() && args.iter().all(Value::is_string),
+                _ => false,
+            })
+            .cloned();
+    }
     event.tool_use_id = opt_s(item, "call_id")
         .or_else(|| opt_s(item, "callId"))
         .or_else(|| opt_s(payload, "call_id"))
