@@ -470,7 +470,7 @@ impl SyncCache {
         if stat.stat_skip_ok != STAT_SKIP_ELIGIBLE
             || !stamp_matches_clean(
                 stamp,
-                (stat.size, stat.mtime_ns, stat.dev, stat.ino, stat.ctime_ns),
+                (stat.size, stat.mtime_ns, stat.ino, stat.ctime_ns),
                 self.racy_cutoff_ns,
             )
         {
@@ -538,7 +538,7 @@ impl SyncCache {
         if stat.stat_skip_ok != STAT_SKIP_ELIGIBLE
             || !stamp_matches_clean(
                 stamp,
-                (stat.size, stat.mtime_ns, stat.dev, stat.ino, stat.ctime_ns),
+                (stat.size, stat.mtime_ns, stat.ino, stat.ctime_ns),
                 self.racy_cutoff_ns,
             )
         {
@@ -547,7 +547,7 @@ impl SyncCache {
         match full_meta {
             Some(fm) => {
                 let fstamp = file_stamp(fm);
-                let (Some(fs), Some(fm_ns), Some(fd), Some(fi), Some(fc)) = (
+                let (Some(fs), Some(fm_ns), Some(_), Some(fi), Some(fc)) = (
                     stat.full_size,
                     stat.full_mtime_ns,
                     stat.full_dev,
@@ -556,7 +556,7 @@ impl SyncCache {
                 ) else {
                     return false;
                 };
-                if !stamp_matches_clean(&fstamp, (fs, fm_ns, fd, fi, fc), self.racy_cutoff_ns)
+                if !stamp_matches_clean(&fstamp, (fs, fm_ns, fi, fc), self.racy_cutoff_ns)
                     || !stat
                         .full_tail_hash
                         .as_deref()
@@ -610,15 +610,14 @@ pub(crate) fn file_stamp(meta: &fs::Metadata) -> FileStamp {
 
 fn stamp_matches_clean(
     stamp: &FileStamp,
-    stored: (i64, i64, i64, i64, i64),
+    stored: (i64, i64, i64, i64),
     racy_cutoff_ns: i64,
 ) -> bool {
     cfg!(unix)
         && i64::try_from(stamp.size).ok() == Some(stored.0)
         && stamp.mtime_ns == stored.1
-        && stamp.dev == stored.2
-        && stamp.ino == stored.3
-        && stamp.ctime_ns == stored.4
+        && stamp.ino == stored.2
+        && stamp.ctime_ns == stored.3
         && stamp.mtime_ns < racy_cutoff_ns
         && stamp.ctime_ns < racy_cutoff_ns
 }
@@ -1985,14 +1984,11 @@ fn stamp_changed_at_same_size(stamp: &FileStamp, stat: Option<&SourceStat>) -> b
     if prev.size != size_i64 {
         return false;
     }
-    prev.mtime_ns != stamp.mtime_ns
-        || prev.dev != stamp.dev
-        || prev.ino != stamp.ino
-        || prev.ctime_ns != stamp.ctime_ns
+    prev.mtime_ns != stamp.mtime_ns || prev.ino != stamp.ino || prev.ctime_ns != stamp.ctime_ns
 }
 
 fn identity_changed(stamp: &FileStamp, stat: Option<&SourceStat>) -> bool {
-    stat.is_some_and(|prev| prev.dev != stamp.dev || prev.ino != stamp.ino)
+    stat.is_some_and(|prev| prev.ino != stamp.ino)
 }
 
 struct FullAppend {
@@ -2091,7 +2087,7 @@ fn check_full_steps(
     let meta = full_path.metadata()?;
     let stamp = file_stamp(&meta);
     if let Some(stat) = stat
-        && let (Some(fs), Some(fm), Some(fd), Some(fi), Some(fc)) = (
+        && let (Some(fs), Some(fm), Some(_), Some(fi), Some(fc)) = (
             stat.full_size,
             stat.full_mtime_ns,
             stat.full_dev,
@@ -2099,7 +2095,7 @@ fn check_full_steps(
             stat.full_ctime_ns,
         )
     {
-        if stamp_matches_clean(&stamp, (fs, fm, fd, fi, fc), racy_cutoff_ns)
+        if stamp_matches_clean(&stamp, (fs, fm, fi, fc), racy_cutoff_ns)
             && stat
                 .full_tail_hash
                 .as_deref()
@@ -2120,7 +2116,6 @@ fn check_full_steps(
                 .or_else(|| prev_hash.strip_prefix("u:"));
             if prev_size_u64 == stamp.size {
                 if fm == stamp.mtime_ns
-                    && fd == stamp.dev
                     && fi == stamp.ino
                     && fc == stamp.ctime_ns
                     && raw_prev.is_some_and(|raw| {
@@ -2136,7 +2131,6 @@ fn check_full_steps(
                 return Ok(FullState::Replaced);
             }
             if prev_size_u64 < stamp.size
-                && fd == stamp.dev
                 && fi == stamp.ino
                 && let Some(verified_hash) = prev_hash.strip_prefix("f:")
                 && let Some(prev_max) = stat.max_step_index
@@ -2351,7 +2345,7 @@ fn check_fast_skip(
         if stat.is_some_and(|s| {
             stamp_matches_clean(
                 &stamp,
-                (s.size, s.mtime_ns, s.dev, s.ino, s.ctime_ns),
+                (s.size, s.mtime_ns, s.ino, s.ctime_ns),
                 cache.racy_cutoff_ns,
             )
         }) {
@@ -2435,7 +2429,7 @@ fn check_fast_skip(
         && matches!(full_state, FullState::None | FullState::Unchanged { .. })
         && stamp_matches_clean(
             &stamp,
-            (prev.size, prev.mtime_ns, prev.dev, prev.ino, prev.ctime_ns),
+            (prev.size, prev.mtime_ns, prev.ino, prev.ctime_ns),
             cache.racy_cutoff_ns,
         )
     {

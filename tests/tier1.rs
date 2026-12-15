@@ -2629,3 +2629,53 @@ fn codex_replay_exports_native_command_with_unchanged_output() {
         .unwrap();
     assert_eq!(output, "oldindexword");
 }
+
+#[test]
+fn a_renumbered_volume_does_not_reparse_unchanged_sources() {
+    let fixture = Fixture::new();
+    let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let backdate = |p: &Path| {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+    };
+    let claude = fixture.path(".claude/projects/sample/renumbered.jsonl");
+    lines(
+        &claude,
+        &[json!({
+            "type": "user",
+            "uuid": "u-renumbered",
+            "timestamp": "2026-12-06T21:00:00Z",
+            "cwd": "/work/sample",
+            "message": {"content": "renumberedword"}
+        })],
+        false,
+    );
+    backdate(&claude);
+    let rollout = fixture.path(ROLLOUT);
+    lines(&rollout, &codex_records(), false);
+    backdate(&rollout);
+    assert_eq!(fixture.sync()["changed"], 2);
+    assert_eq!(fixture.sync()["changed"], 0);
+
+    let con = fixture.db();
+    let revision = |con: &Connection| -> i64 {
+        con.query_row("SELECT coalesce(max(revision),0) FROM delta_log", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+    let before = revision(&con);
+    con.execute(
+        "UPDATE source_stats SET dev=dev+7, full_dev=CASE WHEN full_dev IS NULL THEN NULL ELSE full_dev+7 END",
+        [],
+    )
+    .unwrap();
+    assert_eq!(fixture.sync()["changed"], 0);
+    assert_eq!(revision(&con), before);
+    assert_eq!(matches(&con, "renumberedword"), 1);
+    assert_eq!(matches(&con, "oldindexword"), 1);
+}
