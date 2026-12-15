@@ -210,18 +210,71 @@ fn open_writer(path: &Path) -> Result<Connection> {
 }
 
 fn host(ctx: &Context) -> String {
-    #[cfg(unix)]
-    let machine = sysinfo::System::host_name();
-    #[cfg(windows)]
-    let machine = std::env::var("COMPUTERNAME").ok();
-    #[cfg(not(any(windows, unix)))]
-    let machine = None;
-    crate::scrub::scrub(
-        ctx.host_id
-            .as_deref()
-            .or(machine.as_deref())
-            .unwrap_or("local"),
-    )
+    let machine = ctx.host_id.clone().or_else(machine_name);
+    crate::scrub::scrub(machine.as_deref().unwrap_or("local"))
+}
+
+#[cfg(target_os = "macos")]
+fn machine_name() -> Option<String> {
+    mac_host_name(scutil("HostName"), || scutil("LocalHostName"))
+        .or_else(sysinfo::System::host_name)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn machine_name() -> Option<String> {
+    sysinfo::System::host_name()
+}
+
+#[cfg(windows)]
+fn machine_name() -> Option<String> {
+    std::env::var("COMPUTERNAME").ok()
+}
+
+#[cfg(not(any(windows, unix)))]
+fn machine_name() -> Option<String> {
+    None
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn mac_host_name(
+    host_name: Option<String>,
+    local_host_name: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    host_name.or_else(|| local_host_name().map(|name| format!("{name}.local")))
+}
+
+#[cfg(target_os = "macos")]
+fn scutil(key: &str) -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("/usr/sbin/scutil")
+        .args(["--get", key])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    child.stdout.take()?.read_to_end(&mut buf).ok()?;
+    let name = String::from_utf8(buf).ok()?.trim().to_string();
+    (!name.is_empty()).then_some(name)
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -4339,6 +4392,29 @@ fn repo_root(cwd: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_host_ignores_the_dhcp_name_and_keeps_the_local_host_name() {
+        assert_eq!(
+            mac_host_name(None, || Some("mac-one".into())).as_deref(),
+            Some("mac-one.local")
+        );
+        assert_eq!(
+            mac_host_name(Some("studio.example".into()), || {
+                panic!("LocalHostName looked up although HostName is set")
+            })
+            .as_deref(),
+            Some("studio.example")
+        );
+        assert_eq!(mac_host_name(None, || None), None);
+    }
+
+    #[test]
+    fn host_id_wins_over_the_machine_name() {
+        let mut ctx = Context::from_env();
+        ctx.host_id = Some("pinned-host".into());
+        assert_eq!(host(&ctx), "pinned-host");
+    }
 
     #[test]
     fn event_key_stays_the_first_32_hex_chars_of_sha256() {
