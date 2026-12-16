@@ -91,7 +91,7 @@ def create(home):
         create table session_message(session_id text, type text, data text, time_created integer, seq integer);
     """)
     con.execute("insert into session_v2 values (?,?,?,?,?,?,?,?,?)", (IDS["opencode"], None, cwd, "OpenCode mailbox", '{"id":"fixture-model"}', "build", EPOCH * 1000, (EPOCH + 2) * 1000 + 172, None))
-    con.execute("insert into session_message values (?,?,?,?,?)", (IDS["opencode"], "user", json.dumps({"text": prompt}), EPOCH * 1000, 1))
+    con.execute("insert into session_message values (?,?,?,?,?)", (IDS["opencode"], "user", json.dumps({"text": prompt}), EPOCH * 1000 + 435, 1))
     con.commit(); con.close()
     grok = home / ".grok/sessions/fixture" / IDS["grok"]
     write_json(grok / "summary.json", {"info": {"cwd": cwd}, "generated_title": "Grok mailbox", "created_at": TS, "last_active_at": "2026-09-25T10:00:03Z", "current_model_id": "fixture-model"})

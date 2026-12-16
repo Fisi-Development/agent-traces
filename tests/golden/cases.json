@@ -287,7 +287,7 @@
           {
             "role": "prompt",
             "snippet": "Repair mailbox routing for café FIX-42",
-            "ts": "2026-09-25T10:00:00+00:00"
+            "ts": "2026-09-25T10:00:00.435000+00:00"
           }
         ],
         "home": "~/.local/share/opencode",
@@ -422,34 +422,6 @@
       },
       {
         "_score": 0.84,
-        "archived": false,
-        "branch": null,
-        "cwd": "<HOME>/project",
-        "first_prompt": null,
-        "harness": "opencode",
-        "hits": [
-          {
-            "role": "prompt",
-            "snippet": "Repair mailbox routing for café FIX-42",
-            "ts": "2026-09-25T10:00:00+00:00"
-          }
-        ],
-        "home": "~/.local/share/opencode",
-        "id": "ses_fixture444444",
-        "kind": "main",
-        "launch_launcher": null,
-        "launch_parent": null,
-        "launch_subject": null,
-        "launch_surface": null,
-        "model": "fixture-model",
-        "parent": null,
-        "path": "~/.local/share/opencode/opencode.db#session=ses_fixture444444",
-        "started": "2026-09-25T10:00:00+00:00",
-        "title": "OpenCode mailbox",
-        "updated": "2026-09-25T10:00:02.172000+00:00"
-      },
-      {
-        "_score": 0.84,
         "branch": null,
         "cwd": "<HOME>/project",
         "first_prompt": null,
@@ -475,6 +447,34 @@
         "started": "2026-09-25T10:00:00+00:00",
         "title": "Grok mailbox",
         "updated": "2026-09-25T10:00:03+00:00"
+      },
+      {
+        "_score": 0.84,
+        "archived": false,
+        "branch": null,
+        "cwd": "<HOME>/project",
+        "first_prompt": null,
+        "harness": "opencode",
+        "hits": [
+          {
+            "role": "prompt",
+            "snippet": "Repair mailbox routing for café FIX-42",
+            "ts": "2026-09-25T10:00:00.435000+00:00"
+          }
+        ],
+        "home": "~/.local/share/opencode",
+        "id": "ses_fixture444444",
+        "kind": "main",
+        "launch_launcher": null,
+        "launch_parent": null,
+        "launch_subject": null,
+        "launch_surface": null,
+        "model": "fixture-model",
+        "parent": null,
+        "path": "~/.local/share/opencode/opencode.db#session=ses_fixture444444",
+        "started": "2026-09-25T10:00:00+00:00",
+        "title": "OpenCode mailbox",
+        "updated": "2026-09-25T10:00:02.172000+00:00"
       }
     ],
     "id": "find mailbox routing --json --include-self --sort oldest",

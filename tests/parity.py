@@ -24,6 +24,7 @@ def environment(home):
     for key in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_DATA_HOME", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID"):
         env.pop(key, None)
     env.update(AGENT_TRACES_HOME=str(home), HOME=str(home), USERPROFILE=str(home),
+               HERMES_HOME=str(home / ".hermes"),
                AGENT_TRACES_CACHE=str(home / "cache"), AGENT_TRACES_OUT=str(home / "out"),
                AGENT_TRACES_NOW=corpus.NOW, AGENT_TRACES_HOST_ID="fixture-host", AGENT_TRACES_HOST="fixture-host",
                AGENT_TRACES_PROCESS_SNAPSHOT=str(home / "processes.json"),
@@ -102,6 +103,19 @@ class GoldenStore:
             self.path.write_text(json.dumps(self.entries, indent=2, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
 
 
+def schema_validator():
+    install = "Run python -m pip install --upgrade jsonschema"
+    try:
+        import jsonschema
+    except ImportError as exc:
+        raise SystemExit(f"--schema requires jsonschema ({exc}). {install}") from exc
+    for name in ("Draft202012Validator", "FormatChecker"):
+        if not callable(getattr(jsonschema, name, None)):
+            raise SystemExit(f"--schema requires jsonschema.{name}. {install}")
+    schema = json.loads((ROOT / "schemas/cli-v1.schema.json").read_text(encoding="utf-8"))
+    return jsonschema.Draft202012Validator(schema, format_checker=jsonschema.FormatChecker())
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--binary", type=Path)
@@ -113,6 +127,7 @@ def main():
         ap.error("--update-golden cannot be combined with --case")
     if opts.update_golden and os.name == "nt":
         ap.error("--update-golden runs on Linux or macOS; goldens hold POSIX paths and line endings")
+    validator = schema_validator() if opts.schema else None
     binary = (opts.binary or ROOT / "target/debug" / ("agent-traces.exe" if os.name == "nt" else "agent-traces")).resolve()
     with tempfile.TemporaryDirectory(prefix="agent-traces-parity-") as temp:
         home = Path(temp).resolve()  # the real path: macOS temp dirs sit behind a /private link
@@ -168,14 +183,12 @@ def main():
             smoke = invoke([str(binary), *smoke_args], smoke_env)
             if smoke.returncode not in (0, 1):
                 raise AssertionError("self-contained executable smoke failed: " + repr(smoke_args) + smoke.stderr)
-        if opts.schema:
-            import jsonschema
-            schema = json.loads((ROOT / "schemas/cli-v1.schema.json").read_text(encoding="utf-8"))
+        if validator is not None:
             identity = next(iter(ids.values()))
             for args in (["ls", "--all"], ["find", "mailbox"], ["live"], ["resolve", identity], ["me"], ["handoff", identity]):
                 result = invoke([str(binary), *args, "--json", "--schema-version", "1"], dict(env, CLAUDE_CODE_SESSION_ID=identity))
                 envelope = json.loads(result.stdout)
-                jsonschema.Draft202012Validator(schema, format_checker=jsonschema.FormatChecker()).validate(envelope)
+                validator.validate(envelope)
                 expected_exits = {"ok": 0, "not_found": 1, "error": 2, "partial": 3, "ambiguous": 4}
                 if result.returncode != expected_exits[envelope["status"]]:
                     raise AssertionError("v1 exit/status mismatch: " + args[0])
@@ -208,7 +221,7 @@ def main():
                 for command in (["ls", "--all"], ["live"], ["me"], ["resolve", "absent-session"]):
                     result = invoke([str(binary), *command, "--json", "--schema-version", "1"], empty_env)
                     envelope = json.loads(result.stdout)
-                    jsonschema.Draft202012Validator(schema, format_checker=jsonschema.FormatChecker()).validate(envelope)
+                    validator.validate(envelope)
                     expected = (0, "ok") if command[0] == "ls" else (1, "not_found")
                     if (result.returncode, envelope["status"]) != expected or envelope["complete"] is not True:
                         raise AssertionError("empty-store status/exit regression: " + command[0])
