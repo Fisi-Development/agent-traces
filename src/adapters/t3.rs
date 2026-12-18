@@ -3,6 +3,7 @@ use crate::{
     context::Context,
     model::{Event, Session},
     storage::sqlite as db,
+    traces_db::table_columns,
     util::{one_line, parse_ts, s, truth},
 };
 use anyhow::Result;
@@ -57,19 +58,9 @@ impl T3 {
         };
         let table = "orchestration_v2_projection_subagents";
         let edges = if db::table_exists(&con, table)? {
-            let fields = db::query(
-                &con,
-                "select name from pragma_table_info(?)",
-                &[json!(table)],
-            )?;
-            let has = |name: &str| fields.iter().any(|row| row["name"] == name);
-            let get = |name: &str| {
-                if has(name) {
-                    name.to_owned()
-                } else {
-                    format!("null as {name}")
-                }
-            };
+            let fields = table_columns(&con, table)?;
+            let has = |name: &str| fields.contains(name);
+            let get = |name: &str| db::projection(&fields, &[name], "s");
             let child = if has("payload_json") {
                 let column = if has("child_thread_id") {
                     "child_thread_id"
@@ -85,7 +76,7 @@ impl T3 {
             db::query(
                 &con,
                 &format!(
-                    "select thread_id as parent_t3_thread_id,{child},{},{},{} from {table} order by updated_at,thread_id",
+                    "select thread_id as parent_t3_thread_id,{child},{},{},{} from {table} s order by updated_at,thread_id",
                     get("provider"),
                     get("status"),
                     get("updated_at")
@@ -272,13 +263,8 @@ impl T3 {
         let con = Self::open_v2(ctx)?.ok_or_else(|| anyhow::anyhow!("T3 v2 store not found"))?;
         // All thread, run and checkpoint reads share one SQLite snapshot.
         con.execute_batch("BEGIN")?;
-        let has_updated_at = db::query(
-            &con,
-            "PRAGMA table_info(orchestration_v2_projection_threads)",
-            &[],
-        )?
-        .iter()
-        .any(|column| column["name"] == "updated_at");
+        let has_updated_at =
+            table_columns(&con, "orchestration_v2_projection_threads")?.contains("updated_at");
         threads
             .iter()
             .map(|thread| Self::state_in_snapshot(&con, thread, has_updated_at))

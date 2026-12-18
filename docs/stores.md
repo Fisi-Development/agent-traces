@@ -67,6 +67,7 @@ Surveyed 2026-09-23 on the author's machines; the counts and dates below come fr
 - **Transcript.** `<home>/brain/<conversation_id>/.system_generated/logs/transcript.jsonl` (compact) alongside `transcript_full.jsonl` (untruncated). Records carry `step_index`, `source`, `type` (`USER_INPUT`, `PLANNER_RESPONSE`, `GENERIC`, `SYSTEM_MESSAGE`), `created_at`, `content`, `model`, `tool_calls`, `truncated_fields`, and token counts (`input_tokens`, `cache_read_tokens`, `output_tokens`, `thinking_tokens`). `find`, its index, and the `touched` prefilter prefer `transcript_full.jsonl` when present. `show` and `sync-db` expand truncated content and tool calls only when step index, type, source and creation time match. Sync replays the compact source when the full transcript appears, changes or disappears.
 - **IDE coverage.** IDE conversations stored only in `<home>/conversations/*.pb` do not appear in session listings. `agent-traces where` reports how many `.pb` conversations lack a JSONL transcript.
 - **Subagents.** Child conversations link to their parent via `parent_conversation_id` in `conversation_summaries`.
+- **Freshness stamps.** The metadata cache and normalized sync share `traces_db::file_stamp`, `stamp_matches_clean`, and the two-second `racy_cutoff_ns` guard, so a recently written transcript is never treated as unchanged. Claude's formatted seconds-and-nanoseconds mtime string is a documented exception for its existing metadata cache format; changing that encoding would invalidate cached entries.
 
 ## Hermes
 

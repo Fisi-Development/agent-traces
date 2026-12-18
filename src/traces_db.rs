@@ -98,13 +98,19 @@ pub(crate) fn check_readable_schema(con: &Connection) -> Result<u32> {
     }
 }
 
+pub(crate) fn table_columns(con: &Connection, table: &str) -> Result<HashSet<String>> {
+    Ok(sqlite::query(
+        con,
+        "select name from pragma_table_info(?)",
+        &[json!(table)],
+    )?
+    .into_iter()
+    .filter_map(|row| opt_s(&row, "name"))
+    .collect())
+}
+
 pub(crate) fn has_session_skills_source(con: &Connection) -> bool {
-    con.prepare("PRAGMA table_info(session_skills)")
-        .and_then(|mut s| {
-            s.query_map([], |row| row.get::<_, String>(1))?
-                .collect::<rusqlite::Result<Vec<_>>>()
-        })
-        .is_ok_and(|cols| cols.iter().any(|c| c == "source"))
+    table_columns(con, "session_skills").is_ok_and(|columns| columns.contains("source"))
 }
 
 fn has_store_objects(con: &Connection) -> Result<bool> {
@@ -117,12 +123,7 @@ fn has_store_objects(con: &Connection) -> Result<bool> {
 }
 
 fn has_source_stats_column(con: &Connection, name: &str) -> bool {
-    con.query_row(
-        "SELECT count(*) > 0 FROM pragma_table_info('source_stats') WHERE name=?",
-        [name],
-        |row| row.get(0),
-    )
-    .unwrap_or(false)
+    table_columns(con, "source_stats").is_ok_and(|columns| columns.contains(name))
 }
 
 fn open_writer(path: &Path) -> Result<Connection> {
@@ -291,11 +292,11 @@ struct Watermark {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FileStamp {
-    size: u64,
-    mtime_ns: i64,
-    dev: i64,
-    ino: i64,
-    ctime_ns: i64,
+    pub(crate) size: u64,
+    pub(crate) mtime_ns: i64,
+    pub(crate) dev: i64,
+    pub(crate) ino: i64,
+    pub(crate) ctime_ns: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -434,11 +435,7 @@ impl SyncCache {
                 sources.insert(key, cached);
             }
         }
-        let now_ns = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let racy_cutoff_ns = now_ns.saturating_sub(RACY_WINDOW_NS).min(i64::MAX as u128) as i64;
+        let racy_cutoff_ns = racy_cutoff_ns();
         Ok(Self {
             sources,
             written_session_owners: HashMap::new(),
@@ -691,7 +688,16 @@ pub(crate) fn file_stamp(meta: &fs::Metadata) -> FileStamp {
     }
 }
 
-fn stamp_matches_clean(
+pub(crate) fn racy_cutoff_ns() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        .saturating_sub(RACY_WINDOW_NS)
+        .min(i64::MAX as u128) as i64
+}
+
+pub(crate) fn stamp_matches_clean(
     stamp: &FileStamp,
     stored: (i64, i64, i64, i64),
     racy_cutoff_ns: i64,

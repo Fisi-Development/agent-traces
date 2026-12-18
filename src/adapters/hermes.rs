@@ -4,43 +4,15 @@ use crate::{
     model::{Event, Session},
     scrub::{CopySet, omit_blobs},
     storage::sqlite as db,
+    traces_db::table_columns,
     util::{opt_s, parse_ts, s, truth},
 };
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
-use rusqlite::Connection;
 use serde_json::{Value, json};
-use std::{
-    collections::HashSet,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 pub struct Hermes;
-
-fn columns(con: &Connection, table: &str) -> Result<HashSet<String>> {
-    Ok(db::query(
-        con,
-        "select name from pragma_table_info(?)",
-        &[json!(table)],
-    )?
-    .into_iter()
-    .filter_map(|row| opt_s(&row, "name"))
-    .collect())
-}
-
-fn projection(available: &HashSet<String>, names: &[&str], alias: &str) -> String {
-    names
-        .iter()
-        .map(|name| {
-            if available.contains(*name) {
-                format!("{alias}.{name}")
-            } else {
-                format!("null as {name}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(",")
-}
 
 impl Hermes {
     pub(crate) fn path(ctx: &Context) -> PathBuf {
@@ -61,8 +33,8 @@ impl Hermes {
             return Ok(Vec::new());
         }
         let con = db::open_without_idle_sidecars(ctx, "hermes", &path)?;
-        let sessions = columns(&con, "sessions")?;
-        let messages = columns(&con, "messages")?;
+        let sessions = table_columns(&con, "sessions")?;
+        let messages = table_columns(&con, "messages")?;
         ensure!(
             sessions.contains("id") && messages.contains("session_id"),
             "unsupported Hermes session schema"
@@ -79,7 +51,7 @@ impl Hermes {
         };
         let activity =
             format!("(select max({expression}) from messages m where m.session_id=s.id)");
-        let fields = projection(
+        let fields = db::projection(
             &sessions,
             &[
                 "cwd",
@@ -187,12 +159,12 @@ impl StoreAdapter for Hermes {
     ) -> Result<Box<dyn Iterator<Item = Event> + 'a>> {
         let path = Self::path(ctx);
         let con = db::open_without_idle_sidecars(ctx, "hermes", &path)?;
-        let available = columns(&con, "messages")?;
+        let available = table_columns(&con, "messages")?;
         ensure!(
             available.contains("role"),
             "Hermes messages.role is missing"
         );
-        let fields = projection(
+        let fields = db::projection(
             &available,
             &[
                 "role",

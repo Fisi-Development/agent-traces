@@ -6,6 +6,7 @@ use crate::{
     context::Context,
     model::{Event, Session},
     storage::{jsonl::records, sqlite as db},
+    traces_db::{file_stamp, racy_cutoff_ns, stamp_matches_clean},
     util::{iso, opt_s, parse_ts, s},
 };
 use anyhow::Result;
@@ -154,34 +155,6 @@ fn save_meta_cache(ctx: &Context, cache: &Value) {
     }
 }
 
-fn meta_stamp(meta: &std::fs::Metadata) -> (u64, i64, u64, u64, i64) {
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos().min(i64::MAX as u128) as i64);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let ctime_ns = meta
-            .ctime()
-            .saturating_mul(1_000_000_000)
-            .saturating_add(meta.ctime_nsec());
-        (meta.len(), mtime_ns, meta.dev(), meta.ino(), ctime_ns)
-    }
-    #[cfg(not(unix))]
-    {
-        (meta.len(), mtime_ns, 0, 0, 0)
-    }
-}
-
-fn racy_cutoff_ns() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos().min(i64::MAX as u128) as i64)
-        .saturating_sub(2_000_000_000)
-}
-
 fn build_row(
     ctx: &Context,
     home: &Path,
@@ -197,20 +170,24 @@ fn build_row(
         .and_then(|m| m.modified().ok())
         .map(DateTime::<Utc>::from)
         .map(iso);
-    let stamp = meta.as_ref().map(meta_stamp);
+    let stamp = meta.as_ref().map(file_stamp);
     let cutoff = racy_cutoff_ns();
     let key = path.to_string_lossy().into_owned();
     let cached_hit = cache.as_ref().and_then(|c| {
-        let (size, mtime_ns, dev, ino, ctime_ns) = stamp?;
-        if !cfg!(unix) || mtime_ns >= cutoff || ctime_ns >= cutoff {
-            return None;
-        }
+        let stamp = stamp?;
         let entry = &c[&key];
-        (entry["size"].as_u64() == Some(size)
-            && entry["mtime_ns"].as_i64() == Some(mtime_ns)
-            && entry["dev"].as_u64() == Some(dev)
-            && entry["ino"].as_u64() == Some(ino)
-            && entry["ctime_ns"].as_i64() == Some(ctime_ns)
+        let dev = entry["dev"].as_i64()?;
+        (dev == stamp.dev
+            && stamp_matches_clean(
+                &stamp,
+                (
+                    entry["size"].as_i64()?,
+                    entry["mtime_ns"].as_i64()?,
+                    entry["ino"].as_i64()?,
+                    entry["ctime_ns"].as_i64()?,
+                ),
+                cutoff,
+            )
             && entry["meta"].is_object())
         .then(|| entry["meta"].clone())
     });
@@ -256,7 +233,7 @@ fn build_row(
             }
         }
         if let Some(c) = cache
-            && let Some((size, mtime_ns, dev, ino, ctime_ns)) = stamp
+            && let Some(stamp) = stamp
             && !ctx
                 .diagnostics
                 .borrow()
@@ -264,11 +241,11 @@ fn build_row(
                 .any(|d| d.store_id.as_deref() == Some(key.as_str()))
         {
             c[&key] = json!({
-                "size": size,
-                "mtime_ns": mtime_ns,
-                "dev": dev,
-                "ino": ino,
-                "ctime_ns": ctime_ns,
+                "size": stamp.size,
+                "mtime_ns": stamp.mtime_ns,
+                "dev": stamp.dev,
+                "ino": stamp.ino,
+                "ctime_ns": stamp.ctime_ns,
                 "meta": {
                     "first_prompt": first_prompt,
                     "started": started,
@@ -871,6 +848,26 @@ mod tests {
         let summaries = summary_map(&Context::from_env(), &home);
         assert_eq!(summaries["idle-id"]["title"], "idle title");
         assert!(!wal.exists() && !shm.exists());
+    }
+
+    #[test]
+    fn recent_antigravity_transcript_is_not_clean_for_cache_skip() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("transcript.jsonl");
+        std::fs::write(&path, "{}\n").unwrap();
+        let stamp = file_stamp(&std::fs::metadata(&path).unwrap());
+        let cutoff = racy_cutoff_ns();
+        assert!(stamp.mtime_ns >= cutoff);
+        assert!(!stamp_matches_clean(
+            &stamp,
+            (
+                i64::try_from(stamp.size).unwrap(),
+                stamp.mtime_ns,
+                stamp.ino,
+                stamp.ctime_ns,
+            ),
+            cutoff,
+        ));
     }
 
     #[test]

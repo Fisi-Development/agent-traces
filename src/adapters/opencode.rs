@@ -3,6 +3,7 @@ use crate::{
     context::Context,
     model::{Event, Session},
     storage::sqlite as db,
+    traces_db::table_columns,
     util::{opt_s, parse_ts, s, truth, value_text},
 };
 use anyhow::Result;
@@ -46,12 +47,8 @@ impl OpenCode {
                 ("session_message", "sm_wm", "message_updated"),
                 ("session_part", "sp_wm", "part_updated"),
             ] {
-                let columns = db::query(
-                    &con,
-                    "select name from pragma_table_info(?)",
-                    &[json!(table)],
-                )?;
-                let has = |name: &str| columns.iter().any(|col| col["name"].as_str() == Some(name));
+                let columns = table_columns(&con, table)?;
+                let has = |name: &str| columns.contains(name);
                 if has("session_id") && has("time_updated") {
                     fields.push_str(&format!(",{alias}.{id}"));
                     joins.push_str(&format!(
@@ -64,12 +61,8 @@ impl OpenCode {
             (String::new(), String::new())
         };
         let first_user = if db::table_exists(&con, "session_message")? {
-            let columns = db::query(
-                &con,
-                "select name from pragma_table_info('session_message')",
-                &[],
-            )?;
-            let has = |name: &str| columns.iter().any(|col| col["name"].as_str() == Some(name));
+            let columns = table_columns(&con, "session_message")?;
+            let has = |name: &str| columns.contains(name);
             if ["session_id", "type", "seq", "data"].iter().all(|c| has(c)) {
                 ",(select data from session_message fu where fu.session_id=session_v2.id and fu.type='user' order by fu.seq limit 1) as first_user_data"
             } else {

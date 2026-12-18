@@ -2,7 +2,7 @@ use crate::context::Context;
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OpenFlags, params_from_iter, types::ValueRef};
 use serde_json::{Map, Value};
-use std::{path::Path, time::Duration};
+use std::{collections::HashSet, path::Path, time::Duration};
 pub fn open(ctx: &Context, harness: &str, path: &Path) -> Result<Connection> {
     open_read_only(ctx, harness, path, false)
 }
@@ -149,6 +149,20 @@ pub fn read(
     let con = open(ctx, harness, path)?;
     query(&con, sql, args).inspect_err(|error| report(ctx, harness, path, error))
 }
+pub(crate) fn projection(available: &HashSet<String>, names: &[&str], alias: &str) -> String {
+    names
+        .iter()
+        .map(|name| {
+            if available.contains(*name) {
+                format!("{alias}.{name}")
+            } else {
+                format!("null as {name}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
