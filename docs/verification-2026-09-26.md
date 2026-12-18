@@ -1,7 +1,7 @@
 # Rust port verification, 2026-09-26
 
 This report records local verification before the first push. Current native
-platform results are in [GitHub CI](https://github.com/royalaid/agent-traces/actions/workflows/ci.yml).
+platform results are in [GitHub CI](https://github.com/Fisi-Development/agent-traces/actions/workflows/ci.yml).
 
 Host: a native Windows 11 desktop. Checkout: the `port/rust` branch.
 The separate repository avoids adding a dependency lifecycle to the prose-only

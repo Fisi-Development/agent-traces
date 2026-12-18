@@ -8,23 +8,23 @@ does not require Python, ripgrep, Cargo, or a separately installed SQLite.
 
 Every CLI command is implemented. Windows unit, schema, and golden parity
 checks pass; the Linux musl executable cross-builds. Follow the native Windows,
-macOS ARM64/x64, and Linux [CI results](https://github.com/royalaid/agent-traces/actions/workflows/ci.yml).
+macOS ARM64/x64, and Linux [CI results](https://github.com/Fisi-Development/agent-traces/actions/workflows/ci.yml).
 Stored golden outputs define the regression expectations. See
 [verification and measurements](docs/verification-2026-09-26.md).
-Download native binaries from the [latest release](https://github.com/royalaid/agent-traces/releases/latest).
+Download native binaries from the [latest release](https://github.com/Fisi-Development/agent-traces/releases/latest).
 This package is not published to crates.io.
 
 Development happens in the `agent-traces/` folder of the Harbor monorepo
-(`royalaid/harbor`). This repository, `royalaid/agent-traces`, is its one-way
+(`Fisi-Development/harbor`). This repository, `Fisi-Development/agent-traces`, is its one-way
 published mirror: releases and CI run here, and changes land in Harbor.
 
 ## Install a release
 
-Authenticate GitHub CLI with access to `royalaid/agent-traces`. Download the archive
+Authenticate GitHub CLI with access to `Fisi-Development/agent-traces`. Download the archive
 and its `.sha256` file for your host with:
 
 ```sh
-gh release download --repo royalaid/agent-traces --pattern 'ARCHIVE_NAME*' --dir downloads
+gh release download --repo Fisi-Development/agent-traces --pattern 'ARCHIVE_NAME*' --dir downloads
 ```
 
 | Host | Archive name |
