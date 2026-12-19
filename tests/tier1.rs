@@ -845,17 +845,21 @@ fn mcp_schema_and_search_and_delta_cursor() {
     lines(&fixture.path(ROLLOUT), &records, false);
     fixture.sync();
     let previous = fs::read(&cursor).unwrap();
+    let rejected = fixture.run(&[
+        "export-delta",
+        "--cursor",
+        cursor.to_str().unwrap(),
+        "--max-events",
+        "2",
+    ]);
     assert!(
-        !fixture
-            .run(&[
-                "export-delta",
-                "--cursor",
-                cursor.to_str().unwrap(),
-                "--max-events",
-                "2"
-            ])
-            .status
-            .success()
+        !rejected.status.success(),
+        "export-delta accepted a replacement larger than --max-events"
+    );
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        stderr.contains("replacement requires 3 events; rerun with --max-events at least 3"),
+        "export_delta.rs must keep the stderr sentence that sync_host.REPLACEMENT parses: {stderr}"
     );
     assert_eq!(fs::read(&cursor).unwrap(), previous);
     let replacement = run("3");
