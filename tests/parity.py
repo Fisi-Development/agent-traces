@@ -116,6 +116,12 @@ def schema_validator():
     return jsonschema.Draft202012Validator(schema, format_checker=jsonschema.FormatChecker())
 
 
+def validate_envelope(validator, envelope, args):
+    errors = sorted(validator.iter_errors(envelope), key=lambda error: list(error.absolute_path))
+    if errors:
+        raise AssertionError(f"schema mismatch: {' '.join(args)}: {errors[0].message}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--binary", type=Path)
@@ -188,7 +194,7 @@ def main():
             for args in (["ls", "--all"], ["find", "mailbox"], ["live"], ["resolve", identity], ["me"], ["handoff", identity]):
                 result = invoke([str(binary), *args, "--json", "--schema-version", "1"], dict(env, CLAUDE_CODE_SESSION_ID=identity))
                 envelope = json.loads(result.stdout)
-                validator.validate(envelope)
+                validate_envelope(validator, envelope, args)
                 expected_exits = {"ok": 0, "not_found": 1, "error": 2, "partial": 3, "ambiguous": 4}
                 if result.returncode != expected_exits[envelope["status"]]:
                     raise AssertionError("v1 exit/status mismatch: " + args[0])
@@ -221,7 +227,7 @@ def main():
                 for command in (["ls", "--all"], ["live"], ["me"], ["resolve", "absent-session"]):
                     result = invoke([str(binary), *command, "--json", "--schema-version", "1"], empty_env)
                     envelope = json.loads(result.stdout)
-                    validator.validate(envelope)
+                    validate_envelope(validator, envelope, command)
                     expected = (0, "ok") if command[0] == "ls" else (1, "not_found")
                     if (result.returncode, envelope["status"]) != expected or envelope["complete"] is not True:
                         raise AssertionError("empty-store status/exit regression: " + command[0])
