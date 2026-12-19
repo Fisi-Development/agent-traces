@@ -1286,10 +1286,7 @@ fn execute_with_writers(
                         .then_with(|| s(a, "harness").cmp(s(b, "harness")))
                         .then_with(|| s(a, "id").cmp(s(b, "id")))
                 });
-                gathered
-                    .iter()
-                    .map(|row| agent_traces::usage::extract(ctx, row, row["t3_thread"].clone()))
-                    .collect::<Vec<_>>()
+                agent_traces::usage::extract_rows(ctx, &gathered)
             } else {
                 // Load the T3 v2 and Claude store listings once per process.
                 ctx.memo_stores.set(true);

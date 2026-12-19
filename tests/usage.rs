@@ -1237,3 +1237,301 @@ fn codex_legacy_signatures_restarts_and_sequence_replays() {
     assert_eq!(calls[2]["ts"], "2026-11-03T12:00:14Z");
     assert_eq!(calls[3]["ts"], "2026-11-03T12:00:15Z");
 }
+
+#[test]
+fn usage_of_a_restarted_codex_session_counts_every_rollout_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let id = "00000000-0000-7000-8000-00000000a001";
+    let day = home.join(".codex/sessions/2026/12/11");
+    let first = day.join(format!("rollout-2026-12-11T15-41-47-{id}.jsonl"));
+    let resumed = day.join(format!(
+        "rollout-2026-12-11T15-55-17-{id}_00000000-0000-7000-8000-00000000a002.jsonl"
+    ));
+    let meta = |ts: &str| json!({"type":"session_meta","timestamp":ts,"payload":{"id":id,"session_id":id,"cwd":"/fixture","timestamp":ts}});
+    write(
+        &first,
+        vec![
+            meta("2026-12-11T23:41:47Z"),
+            codex_context("fixture-codex"),
+            codex_event(
+                "2026-12-11T23:42:00Z",
+                codex_usage(100, 40, 0, 10, 0),
+                codex_usage(100, 40, 0, 10, 0),
+            ),
+            codex_event(
+                "2026-12-11T23:43:00Z",
+                codex_usage(200, 150, 0, 20, 0),
+                codex_usage(300, 190, 0, 30, 0),
+            ),
+        ],
+    );
+    write(
+        &resumed,
+        vec![
+            meta("2026-12-11T23:55:17Z"),
+            codex_context("fixture-codex"),
+            codex_event(
+                "2026-12-11T23:55:20Z",
+                codex_usage(200, 150, 0, 20, 0),
+                codex_usage(300, 190, 0, 30, 0),
+            ),
+            codex_event(
+                "2026-12-11T23:56:00Z",
+                codex_usage(400, 300, 0, 40, 0),
+                codex_usage(700, 490, 0, 70, 0),
+            ),
+        ],
+    );
+    let con = Connection::open(home.join(".codex/state_5.sqlite")).unwrap();
+    con.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE threads(id TEXT,cwd TEXT,created_at INTEGER,updated_at INTEGER,rollout_path TEXT,source TEXT);").unwrap();
+    con.execute(
+        "INSERT INTO threads VALUES(?,'/fixture',1797033317,1797034560,?,'vscode')",
+        [id, &resumed.to_string_lossy()],
+    )
+    .unwrap();
+    drop(con);
+    let usage = |extra: &[&str], since: &str| {
+        rows(run(
+            home,
+            &[
+                extra,
+                &[
+                    "--json",
+                    "--since",
+                    since,
+                    "--until",
+                    "2026-12-13T00:00:00Z",
+                ][..],
+            ]
+            .concat(),
+        ))
+    };
+    let address = format!("codex:{id}");
+    let by_id = usage(&["usage", &address], "2026-12-01T00:00:00Z");
+    assert_eq!(by_id.len(), 1);
+    assert_eq!(by_id[0]["calls"], 3, "{}", by_id[0]);
+    assert_eq!(by_id[0]["input_tokens"], 210);
+    assert_eq!(by_id[0]["cache_read_tokens"], 490);
+    assert_eq!(by_id[0]["output_tokens"], 70);
+    assert_eq!(by_id[0]["total_tokens"], 770);
+    assert_eq!(by_id[0]["started"], "2026-12-11T23:41:47Z");
+    assert_eq!(by_id[0]["path"], resumed.to_string_lossy().as_ref());
+    let calls = usage(&["usage", id, "--calls"], "2026-12-01T00:00:00Z");
+    assert_eq!(
+        calls
+            .iter()
+            .map(|c| c["ts"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "2026-12-11T23:42:00Z",
+            "2026-12-11T23:43:00Z",
+            "2026-12-11T23:56:00Z"
+        ]
+    );
+    let whole = usage(&["usage"], "2026-12-01T00:00:00Z");
+    assert_eq!(whole.len(), 1, "one row per restarted session: {whole:?}");
+    assert_eq!(whole[0]["total_tokens"], 770);
+    let after_restart = usage(&["usage", &address], "2026-12-11T23:50:00Z");
+    assert_eq!(after_restart[0]["total_tokens"], 440);
+    let whole_after_restart = usage(&["usage"], "2026-12-11T23:50:00Z");
+    assert_eq!(
+        whole_after_restart
+            .iter()
+            .map(|r| r["total_tokens"].as_u64().unwrap())
+            .sum::<u64>(),
+        440
+    );
+    let archived = home.join(".codex/archived_sessions");
+    fs::create_dir_all(&archived).unwrap();
+    fs::copy(&resumed, archived.join(resumed.file_name().unwrap())).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&first)
+        .unwrap()
+        .set_modified(
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_790_000_000),
+        )
+        .unwrap();
+    for (extra, since, total) in [
+        (&["usage"][..], "2026-12-01T00:00:00Z", 770),
+        (&["usage"][..], "2026-12-11T23:50:00Z", 440),
+        (&["usage", &address][..], "2026-12-01T00:00:00Z", 770),
+        (&["usage", &address][..], "2026-12-11T23:50:00Z", 440),
+    ] {
+        let got = usage(extra, since);
+        assert_eq!(
+            got.iter()
+                .map(|r| r["total_tokens"].as_u64().unwrap())
+                .sum::<u64>(),
+            total,
+            "{extra:?} since {since}, first file outside the window, archived copy present: {got:?}"
+        );
+    }
+}
+
+#[test]
+fn restarted_codex_usage_reads_the_readable_home_and_the_complete_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let id = "00000000-0000-7000-8000-00000000b001";
+    let index = |codex: &Path, rollout: &Path| {
+        fs::create_dir_all(codex).unwrap();
+        let con = Connection::open(codex.join("state_5.sqlite")).unwrap();
+        con.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE threads(id TEXT,cwd TEXT,created_at INTEGER,updated_at INTEGER,rollout_path TEXT,source TEXT);").unwrap();
+        con.execute(
+            "INSERT INTO threads VALUES(?,'/fixture',1797033317,1797034560,?,'vscode')",
+            [id, &rollout.to_string_lossy()],
+        )
+        .unwrap();
+    };
+    let meta = |ts: &str| json!({"type":"session_meta","timestamp":ts,"payload":{"id":id,"session_id":id,"cwd":"/fixture","timestamp":ts}});
+    let stale = home.join(".codex");
+    index(
+        &stale,
+        &stale.join(format!(
+            "sessions/2026/12/11/rollout-2026-12-11T15-55-17-{id}_gone.jsonl"
+        )),
+    );
+    let live = home.join(".codex-live");
+    let day = live.join("sessions/2026/12/11");
+    let resumed_name =
+        format!("rollout-2026-12-11T15-55-17-{id}_00000000-0000-7000-8000-00000000b002.jsonl");
+    let resumed = day.join(&resumed_name);
+    write(
+        &day.join(format!("rollout-2026-12-11T15-41-47-{id}.jsonl")),
+        vec![
+            meta("2026-12-11T23:41:47Z"),
+            codex_context("fixture-codex"),
+            codex_event(
+                "2026-12-11T23:42:00Z",
+                codex_usage(100, 40, 0, 10, 0),
+                codex_usage(100, 40, 0, 10, 0),
+            ),
+            codex_event(
+                "2026-12-11T23:43:00Z",
+                codex_usage(200, 150, 0, 20, 0),
+                codex_usage(300, 190, 0, 30, 0),
+            ),
+        ],
+    );
+    let resumed_records = vec![
+        meta("2026-12-11T23:55:17Z"),
+        codex_context("fixture-codex"),
+        codex_event(
+            "2026-12-11T23:55:20Z",
+            codex_usage(200, 150, 0, 20, 0),
+            codex_usage(300, 190, 0, 30, 0),
+        ),
+        codex_event(
+            "2026-12-11T23:56:00Z",
+            codex_usage(400, 300, 0, 40, 0),
+            codex_usage(700, 490, 0, 70, 0),
+        ),
+    ];
+    write(&resumed, resumed_records[..2].to_vec());
+    write(
+        &live.join("archived_sessions").join(&resumed_name),
+        resumed_records,
+    );
+    index(&live, &resumed);
+    let usage = |extra: &[&str]| {
+        let got = rows(run(
+            home,
+            &[
+                extra,
+                &[
+                    "--json",
+                    "--since",
+                    "2026-12-01T00:00:00Z",
+                    "--until",
+                    "2026-12-13T00:00:00Z",
+                ][..],
+            ]
+            .concat(),
+        ));
+        assert_eq!(got.len(), 1, "{extra:?}: {got:?}");
+        assert_eq!(got[0]["total_tokens"], 770, "{extra:?}: {got:?}");
+        assert_eq!(got[0]["calls"], 3, "{extra:?}: {got:?}");
+    };
+    usage(&["usage"]);
+    usage(&["usage", &format!("codex:{id}")]);
+    fs::remove_dir_all(&stale).unwrap();
+    usage(&["usage"]);
+    usage(&["usage", &format!("codex:{id}")]);
+    fs::remove_file(live.join("state_5.sqlite")).unwrap();
+    usage(&["usage", &format!("codex:{id}")]);
+}
+
+#[test]
+fn restarted_codex_usage_reads_a_compressed_resume_over_a_truncated_archived_copy() {
+    use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let id = "00000000-0000-7000-8000-00000000c001";
+    let codex = home.join(".codex");
+    let day = codex.join("sessions/2026/12/11");
+    let meta = |ts: &str| json!({"type":"session_meta","timestamp":ts,"payload":{"id":id,"session_id":id,"cwd":"/fixture","timestamp":ts}});
+    write(
+        &day.join(format!("rollout-2026-12-11T15-41-47-{id}.jsonl")),
+        vec![
+            meta("2026-12-11T23:41:47Z"),
+            codex_context("fixture-codex"),
+            codex_event(
+                "2026-12-11T23:42:00Z",
+                codex_usage(100, 40, 0, 10, 0),
+                codex_usage(100, 40, 0, 10, 0),
+            ),
+        ],
+    );
+    let resumed_name =
+        format!("rollout-2026-12-11T15-55-17-{id}_00000000-0000-7000-8000-00000000c002.jsonl");
+    let resumed = day.join(&resumed_name);
+    let records = vec![
+        meta("2026-12-11T23:55:17Z"),
+        codex_context("fixture-codex"),
+        codex_event(
+            "2026-12-11T23:55:30Z",
+            codex_usage(200, 150, 0, 20, 0),
+            codex_usage(300, 190, 0, 30, 0),
+        ),
+        codex_event(
+            "2026-12-11T23:56:00Z",
+            codex_usage(400, 300, 0, 40, 0),
+            codex_usage(700, 490, 0, 70, 0),
+        ),
+    ];
+    write(&resumed, records.clone());
+    fs::write(
+        format!("{}.zst", resumed.display()),
+        compress_to_vec(&fs::read(&resumed).unwrap()[..], CompressionLevel::Fastest),
+    )
+    .unwrap();
+    fs::remove_file(&resumed).unwrap();
+    write(
+        &codex.join("archived_sessions").join(&resumed_name),
+        records[..3].to_vec(),
+    );
+    let con = Connection::open(codex.join("state_5.sqlite")).unwrap();
+    con.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE threads(id TEXT,cwd TEXT,created_at INTEGER,updated_at INTEGER,rollout_path TEXT,source TEXT);").unwrap();
+    con.execute(
+        "INSERT INTO threads VALUES(?,'/fixture',1797033317,1797034560,?,'vscode')",
+        [id, &resumed.to_string_lossy()],
+    )
+    .unwrap();
+    drop(con);
+    let window = [
+        "--json",
+        "--since",
+        "2026-12-01T00:00:00Z",
+        "--until",
+        "2026-12-13T00:00:00Z",
+    ];
+    let address = format!("codex:{id}");
+    for extra in [&["usage"][..], &["usage", &address][..]] {
+        let got = rows(run(home, &[extra, &window[..]].concat()));
+        assert_eq!(got.len(), 1, "{extra:?}: {got:?}");
+        assert_eq!(got[0]["calls"], 3, "{extra:?}: {got:?}");
+        assert_eq!(got[0]["total_tokens"], 770, "{extra:?}: {got:?}");
+    }
+}

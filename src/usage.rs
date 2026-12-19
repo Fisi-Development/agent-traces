@@ -1,6 +1,6 @@
 //! Full-transcript usage extraction, kept separate from session listing.
 use crate::{
-    adapters::opencode::OpenCode,
+    adapters::{StoreAdapter, codex::Codex, opencode::OpenCode},
     context::Context,
     core,
     model::Session,
@@ -10,7 +10,7 @@ use crate::{
 use anyhow::Result;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Harnesses with no usage of their own: a T3 row is a thread, not a
 /// transcript, and Grok's transcript records no token counts. Every other
@@ -36,7 +36,20 @@ pub fn harness_help() -> String {
 }
 
 pub fn session(ctx: &Context, id: &str) -> Result<(Value, Vec<Value>)> {
-    let row = core::pick_one(ctx, id, true)?;
+    let row = match core::pick_one(ctx, id, true) {
+        Ok(row) => row,
+        Err(error) => match error.downcast_ref::<core::SelectionError>() {
+            Some(core::SelectionError::Ambiguous(rows))
+                if rows
+                    .iter()
+                    .all(|r| s(r, "harness") == "codex" && r["id"] == rows[0]["id"]) =>
+            {
+                let rows = Codex::session_rollouts(ctx, &Codex.homes(ctx), rows.clone());
+                return Ok(codex_session(ctx, rows, Value::Null));
+            }
+            _ => return Err(error),
+        },
+    };
     // pick_one may attach a T3 alias even for a provider query. Only expose it
     // when the query actually names a T3 thread.
     let t3_thread = if s(&row, "harness") == "t3" {
@@ -53,19 +66,134 @@ pub fn session(ctx: &Context, id: &str) -> Result<(Value, Vec<Value>)> {
             Value::Null
         }
     };
+    let homes = if s(&row, "harness") == "codex" {
+        Codex.homes(ctx)
+    } else {
+        vec![]
+    };
+    let row = if homes.is_empty() {
+        vec![row]
+    } else {
+        Codex::session_rollouts(ctx, &homes, vec![row])
+    };
     if !t3_thread.is_null()
-        && !["t3", "opencode", "hermes"].contains(&s(&row, "harness"))
-        && !jsonl::exists(&ctx.expand(s(&row, "path")))
+        && !["t3", "opencode", "hermes"].contains(&s(&row[0], "harness"))
+        && !row.iter().any(|r| jsonl::exists(&ctx.expand(s(r, "path"))))
     {
         let thread = core::pick_one(ctx, id, false)?;
         return Ok(extract(ctx, &thread, t3_thread));
     }
-    Ok(extract(ctx, &row, t3_thread))
+    if homes.is_empty() {
+        return Ok(extract(ctx, &row[0], t3_thread));
+    }
+    Ok(codex_session(ctx, row, t3_thread))
 }
 
-/// One session row's usage, from its own transcript. A window read calls this
-/// once per row from `core::gather` instead of resolving ids one at a time.
+/// One session row's usage, from its own transcript.
 pub fn extract(ctx: &Context, row: &Session, t3_thread: Value) -> (Value, Vec<Value>) {
+    extract_marked(ctx, row, t3_thread, &mut Vec::new())
+}
+
+/// Each row's usage for a window read, one result per session: the rows of
+/// one Codex id (a restarted session's rollouts) are read as one session.
+pub fn extract_rows(ctx: &Context, rows: &[Session]) -> Vec<(Value, Vec<Value>)> {
+    let homes = Codex.homes(ctx);
+    let mut order: Vec<Vec<Session>> = Vec::new();
+    let mut codex: HashMap<String, usize> = HashMap::new();
+    for row in rows {
+        if s(row, "harness") == "codex" {
+            if let Some(&i) = codex.get(s(row, "id")) {
+                order[i].push(row.clone());
+                continue;
+            }
+            codex.insert(s(row, "id").to_owned(), order.len());
+        }
+        order.push(vec![row.clone()]);
+    }
+    order
+        .into_iter()
+        .map(|group| {
+            if s(&group[0], "harness") == "codex" {
+                let t3_thread = group[0]["t3_thread"].clone();
+                codex_session(ctx, Codex::session_rollouts(ctx, &homes, group), t3_thread)
+            } else {
+                extract(ctx, &group[0], group[0]["t3_thread"].clone())
+            }
+        })
+        .collect()
+}
+
+/// One Codex session read from all its rollouts. Each file is read on its own
+/// and a call is named by Codex's running token counter after it (numbered
+/// within its file, as a counter reset can repeat one), which a restart
+/// continues and a copy repeats, so the union counts every call once whichever
+/// copies are complete, compressed, archived or missing.
+fn codex_session(ctx: &Context, rows: Vec<Session>, t3_thread: Value) -> (Value, Vec<Value>) {
+    let mut read = Vec::new();
+    let mut unread = None;
+    for row in &rows {
+        let mut marks = Vec::new();
+        let (session, calls) = extract_marked(ctx, row, t3_thread.clone(), &mut marks);
+        if session["note"].is_null() {
+            read.push((row, session, calls, marks));
+        } else if unread.is_none() {
+            unread = Some((session, calls));
+        }
+    }
+    let base = read
+        .iter()
+        .position(|(row, ..)| s(row, "kind") != "unindexed")
+        .unwrap_or(0);
+    if read.is_empty() {
+        return unread.unwrap_or_else(|| extract(ctx, &rows[0], t3_thread));
+    }
+    let mut out = read[base].1.clone();
+    let started = read
+        .iter()
+        .filter_map(|(_, x, ..)| parse_ts(&x["started"]).map(|t| (t, x["started"].clone())))
+        .min_by_key(|(t, _)| *t);
+    let updated = read
+        .iter()
+        .filter_map(|(_, x, ..)| parse_ts(&x["updated"]).map(|t| (t, x["updated"].clone())))
+        .max_by_key(|(t, _)| *t);
+    if let (Some((start, started)), Some((end, updated))) = (started, updated) {
+        out["started"] = started;
+        out["updated"] = updated;
+        out["wall_s"] = json!((end - start).num_seconds());
+    }
+    if out["model"].is_null() {
+        out["model"] = read
+            .iter()
+            .map(|(_, x, ..)| x["model"].clone())
+            .find(|m| !m.is_null())
+            .unwrap_or(Value::Null);
+    }
+    let mut calls: Vec<(Value, Option<String>)> = read
+        .into_iter()
+        .flat_map(|(_, _, calls, marks)| calls.into_iter().zip(marks))
+        .collect();
+    calls.sort_by_key(|(call, _)| parse_ts(&call["ts"]));
+    let (mut counters, mut keys) = (HashSet::new(), HashSet::new());
+    let calls = calls
+        .into_iter()
+        .filter(|(call, mark)| {
+            mark.as_ref().is_none_or(|m| counters.insert(m.clone()))
+                && call["dedupe_key"]
+                    .as_str()
+                    .is_none_or(|k| keys.insert(k.to_owned()))
+        })
+        .map(|(call, _)| call)
+        .collect::<Vec<_>>();
+    sum_calls(&mut out, &calls);
+    (out, calls)
+}
+
+fn extract_marked(
+    ctx: &Context,
+    row: &Session,
+    t3_thread: Value,
+    marks: &mut Vec<Option<String>>,
+) -> (Value, Vec<Value>) {
     let finalized = core::legacy_row(row);
     let mut call_rows = Vec::new();
     let wall = parse_ts(&row["started"])
@@ -342,6 +470,7 @@ pub fn extract(ctx: &Context, row: &Session, t3_thread: Value) -> (Value, Vec<Va
         let mut state = CodexState::default();
         let mut tools = Vec::new();
         let mut occurrences = HashMap::new();
+        let mut counters: HashMap<String, usize> = HashMap::new();
         for (_, record) in records {
             let payload = &record["payload"];
             let kind = s(payload, "type");
@@ -365,6 +494,12 @@ pub fn extract(ctx: &Context, row: &Session, t3_thread: Value) -> (Value, Vec<Va
                 );
                 let occurrence = occurrences.entry(prefix.clone()).or_insert(0);
                 *occurrence += 1;
+                marks.push(request.counter.map(|c| {
+                    let mark = format!("{session_id}:{:?}:{:?}", c.0, request.usage.0);
+                    let nth = counters.entry(mark.clone()).or_insert(0);
+                    *nth += 1;
+                    format!("{mark}:{nth}")
+                }));
                 call_rows.push(json!({"id":row["id"],"harness":harness,
                     "ts":request.ts.to_rfc3339_opts(SecondsFormat::AutoSi, true),"model":request.model,
                     "input_tokens":uncached,"cache_read_tokens":cached,"cache_write_tokens":write,
@@ -470,6 +605,7 @@ struct CodexRequest {
     model: String,
     speed: &'static str,
     usage: CodexUsage,
+    counter: Option<CodexUsage>,
 }
 struct CodexState {
     model: String,
@@ -524,6 +660,7 @@ impl CodexState {
             model: self.model.clone(),
             speed: self.speed,
             usage,
+            counter: None,
         }
     }
     fn bridge(
@@ -683,7 +820,10 @@ impl CodexState {
             self.cumulative = Some(advanced);
         }
         self.last_signature = Some(last);
-        unreported.push(self.request(ts, last));
+        unreported.push(CodexRequest {
+            counter: cumulative,
+            ..self.request(ts, last)
+        });
         unreported
     }
 }

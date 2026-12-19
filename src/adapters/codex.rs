@@ -259,6 +259,39 @@ impl Codex {
         }
         (paths, stale)
     }
+    /// A home's rollout files named for one session id, from a listing made once per process.
+    fn rollouts_of(ctx: &Context, home: &Path, id: &str) -> Vec<PathBuf> {
+        let mut cache = ctx.codex_rollouts.borrow_mut();
+        let by_id = cache.entry(home.to_path_buf()).or_insert_with(|| {
+            let mut by_id: HashMap<String, Vec<PathBuf>> = HashMap::new();
+            for path in Self::rollout_files(home) {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                if let Some(id) = name.get(28..64) {
+                    by_id.entry(id.to_owned()).or_default().push(path);
+                }
+            }
+            by_id
+        });
+        by_id.get(id).cloned().unwrap_or_default()
+    }
+    /// The rows of one Codex session plus every rollout of its id in `homes`:
+    /// a T3 restart continues a session in a new rollout and the index names
+    /// only the newest, and archived or compressed copies sit beside it.
+    pub fn session_rollouts(ctx: &Context, homes: &[PathBuf], rows: Vec<Session>) -> Vec<Session> {
+        let Some(id) = rows.first().map(|r| s(r, "id").to_owned()) else {
+            return rows;
+        };
+        let mut out = rows;
+        for home in homes {
+            for path in Self::rollouts_of(ctx, home, &id) {
+                let row = Self::from_rollout(ctx, home, &path);
+                if s(&row, "id") == id {
+                    out.push(row);
+                }
+            }
+        }
+        one_row_per_transcript(ctx, out)
+    }
     fn unindexed(
         ctx: &Context,
         home: &Path,

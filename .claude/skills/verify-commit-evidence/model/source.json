@@ -3,8 +3,8 @@
     "src/evidence.rs": "720cdce132be4252634e216e3ee23e9df94702df02b5d4794eb2cce37b3b8169",
     "docs/commit-evidence.md": "bacc5a8899cdbad75534e0155b1ad608e4a6629b13fc5dc7dc0e95ce2205e069",
     "tests/commit_evidence_properties.rs": "a8ef4ec123f2ed004abc03ca4c35d1d85af796b4215ae99fd47a1f6b48880d88",
-    "Cargo.toml": "80f96577837c1dc0ffe8237c3ccde6b6519eb3dcceeac094c1452acbbcdd7a0a",
-    "Cargo.lock": "af318d4177e800f1d346ec57978fed7116cd5f2c2c462b2779d90485c41dfb05"
+    "Cargo.toml": "de0553b7fc37bb5fd80886580cd0b38dc44066c38880d8edad97239c54c23a7e",
+    "Cargo.lock": "604f6485594f634ede3a7da44b7c448099f86a2d4104d1686aa46b64e140da03"
   },
   "mutations": {
     "bc84f6433516cc755ae1e32e3c6fb6b51de908cd5d10b6953acc8942a0653955": "HexSubstring",

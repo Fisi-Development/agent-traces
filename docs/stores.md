@@ -148,6 +148,18 @@ missing transcript, an unsupported harness and a T3 thread without a provider
 transcript report null counts with a note. Wall
 time is the whole-second difference between the session row's start and update.
 
+A Codex session can span several rollouts: a T3 restart continues it in
+`rollout-<time>-<id>_<segment>.jsonl` and the index names only that file, and
+archived or `.zst` copies can sit beside any of them. Usage, by id and over a
+window, reads every rollout of the id in every home as one session and prints
+one row for it, starting at its first rollout. Each file is parsed on its own;
+a call is named by the cumulative `total_token_usage` after it together with
+its `last_token_usage` (numbered within its file), so a copy, or a resumed file
+that repeats a count under a new timestamp, adds nothing, and no copy has to be
+chosen. A call whose record has no cumulative total is matched by its
+`dedupe_key` alone. Before 0.5.22 `usage ID` read only the indexed rollout, and
+a window read printed one row per rollout.
+
 ## Normalized database
 
 `sync-db` writes scrubbed session metadata, events and their file, commit and skill references to `traces.sqlite` in the CLI cache. `--db PATH` selects another database. The first sync upgrades a version 1 store to version 2 and starts replaying available transcripts to recover skill loads. `--replay-budget-secs` limits replay per run (default 900 s). Once the budget expires, `sync-db` defers unchanged sources to later runs and reports their count as `replay_pending` per harness. New and changed sources still sync. `--full` ignores the budget. Watermarks and sessions are keyed by host: `AGENT_TRACES_HOST_ID` when set, else the machine name. On macOS that name is `scutil --get HostName`, else `<LocalHostName>.local`, so a network change does not fork the host and re-ingest every source. Only when both lookups fail does it fall back to the system hostname, which can be a network-assigned DHCP name. JSONL sources resume from a byte offset plus a SHA-256 of the preceding 4 KiB. A changed tail or changed mutable SQLite session replaces that source's rows in a transaction. T3 contributes thread metadata and relationships. Provider stores supply the transcript text.
