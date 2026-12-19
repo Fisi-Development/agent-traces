@@ -242,38 +242,40 @@ fn folded_t3_rows_use_the_provider_prompt() {
     assert_eq!(usage[0]["launch"]["surface"], "bosun");
 }
 fn load_stamp_vectors() -> Value {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../front-door/spend/stamp-vectors.json");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stamp-vectors.json");
     let text = fs::read_to_string(&path).unwrap_or_else(|error| {
         panic!(
-            "update front-door/spend/stamp-vectors.json and the other parser: cannot read {}: {error}",
+            "update agent-traces/tests/fixtures/stamp-vectors.json and the other parser: cannot read {}: {error}",
             path.display()
         )
     });
     serde_json::from_str(&text).unwrap_or_else(|error| {
-        panic!("update front-door/spend/stamp-vectors.json and the other parser: {error}")
+        panic!(
+            "update agent-traces/tests/fixtures/stamp-vectors.json and the other parser: {error}"
+        )
     })
 }
 fn vector_expectation(vector: &Value, parser: &str, name: &str) -> (bool, Option<Value>) {
     let expected = vector.get(parser).unwrap_or_else(|| {
-        panic!("{name}: update front-door/spend/stamp-vectors.json and the other parser: missing {parser} expectation")
+        panic!("{name}: update agent-traces/tests/fixtures/stamp-vectors.json and the other parser: missing {parser} expectation")
     });
     match expected.get("result").and_then(Value::as_str) {
         Some("accept") => {
             let fields = expected.get("fields").filter(|value| value.is_object()).unwrap_or_else(|| {
-                panic!("{name}: update front-door/spend/stamp-vectors.json and the other parser: {parser} accept needs fields")
+                panic!("{name}: update agent-traces/tests/fixtures/stamp-vectors.json and the other parser: {parser} accept needs fields")
             });
             (true, Some(fields.clone()))
         }
         Some("reject") => {
             if expected.get("fields").is_some_and(|value| !value.is_null()) {
                 panic!(
-                    "{name}: update front-door/spend/stamp-vectors.json and the other parser: {parser} reject must not have fields"
+                    "{name}: update agent-traces/tests/fixtures/stamp-vectors.json and the other parser: {parser} reject must not have fields"
                 );
             }
             (false, None)
         }
         _ => panic!(
-            "{name}: update front-door/spend/stamp-vectors.json and the other parser: {parser} result must be accept or reject"
+            "{name}: update agent-traces/tests/fixtures/stamp-vectors.json and the other parser: {parser} result must be accept or reject"
         ),
     }
 }
@@ -283,32 +285,32 @@ fn shared_stamp_vectors_pin_both_parsers() {
     assert_eq!(
         document.get("format").and_then(Value::as_str),
         Some("harbor-launch-stamp-vectors/v1"),
-        "update front-door/spend/stamp-vectors.json and the other parser"
+        "update agent-traces/tests/fixtures/stamp-vectors.json and the other parser"
     );
     let vectors = document
         .get("vectors")
         .and_then(Value::as_array)
         .filter(|vectors| !vectors.is_empty())
         .unwrap_or_else(|| {
-            panic!("update front-door/spend/stamp-vectors.json and the other parser: vectors must be a non-empty array")
+            panic!("update agent-traces/tests/fixtures/stamp-vectors.json and the other parser: vectors must be a non-empty array")
         });
     for vector in vectors {
         let name = vector.get("name").and_then(Value::as_str).unwrap_or_else(|| {
-            panic!("update front-door/spend/stamp-vectors.json and the other parser: vector without name")
+            panic!("update agent-traces/tests/fixtures/stamp-vectors.json and the other parser: vector without name")
         });
         let input = vector.get("input").and_then(Value::as_str).unwrap_or_else(|| {
-            panic!("{name}: update front-door/spend/stamp-vectors.json and the other parser: input must be a string")
+            panic!("{name}: update agent-traces/tests/fixtures/stamp-vectors.json and the other parser: input must be a string")
         });
         let (rust_accepts, rust_fields) = vector_expectation(vector, "rust", name);
         let (python_accepts, python_fields) = vector_expectation(vector, "python", name);
         let divergence = vector.get("divergence").unwrap_or_else(|| {
-            panic!("{name}: update front-door/spend/stamp-vectors.json and the other parser: divergence key missing")
+            panic!("{name}: update agent-traces/tests/fixtures/stamp-vectors.json and the other parser: divergence key missing")
         });
         let label = match divergence {
             Value::Null => None,
             Value::String(label) => Some(label.as_str()),
             _ => panic!(
-                "{name}: update front-door/spend/stamp-vectors.json and the other parser: divergence must be null or a label"
+                "{name}: update agent-traces/tests/fixtures/stamp-vectors.json and the other parser: divergence must be null or a label"
             ),
         };
         let expected_label = match (rust_accepts, python_accepts) {
@@ -318,29 +320,29 @@ fn shared_stamp_vectors_pin_both_parsers() {
         };
         assert_eq!(
             label, expected_label,
-            "{name}: update front-door/spend/stamp-vectors.json and the other parser"
+            "{name}: update agent-traces/tests/fixtures/stamp-vectors.json and the other parser"
         );
         if rust_accepts && python_accepts {
             assert_eq!(
                 rust_fields, python_fields,
-                "{name}: accepted fields differ; update front-door/spend/stamp-vectors.json and the other parser"
+                "{name}: accepted fields differ; update agent-traces/tests/fixtures/stamp-vectors.json and the other parser"
             );
         }
         let head: String = input.chars().take(launch::WINDOW).collect();
         match (rust_accepts, launch::parse(&head)) {
             (true, Some(actual)) => {
                 let expected = rust_fields.unwrap_or_else(|| {
-                    panic!("{name}: update front-door/spend/stamp-vectors.json and the other parser: missing rust fields")
+                    panic!("{name}: update agent-traces/tests/fixtures/stamp-vectors.json and the other parser: missing rust fields")
                 });
                 assert_eq!(
                     Value::Object(actual),
                     expected,
-                    "{name}: rust parser drift; update front-door/spend/stamp-vectors.json and the other parser"
+                    "{name}: rust parser drift; update agent-traces/tests/fixtures/stamp-vectors.json and the other parser"
                 );
             }
             (false, None) => {}
             (expected, actual) => panic!(
-                "{name}: rust parser expected accept={expected}, got {actual:?}; update front-door/spend/stamp-vectors.json and the other parser"
+                "{name}: rust parser expected accept={expected}, got {actual:?}; update agent-traces/tests/fixtures/stamp-vectors.json and the other parser"
             ),
         }
     }

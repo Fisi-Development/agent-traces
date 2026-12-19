@@ -1,0 +1,345 @@
+{
+  "format": "harbor-launch-stamp-vectors/v1",
+  "vectors": [
+    {
+      "name": "minimal_valid",
+      "input": "[harbor-launch v1 surface=bosun subject=case:example launcher=bosun-tick]",
+      "rust": {
+        "result": "accept",
+        "fields": {
+          "surface": "bosun",
+          "subject": "case:example",
+          "launcher": "bosun-tick"
+        }
+      },
+      "python": {
+        "result": "accept",
+        "fields": {
+          "surface": "bosun",
+          "subject": "case:example",
+          "launcher": "bosun-tick"
+        }
+      },
+      "divergence": null
+    },
+    {
+      "name": "all_common_keys_and_percent_decoding",
+      "input": "[harbor-launch v1 surface=lore subject=goal:fix%20it launcher=handoff parent=claude:abc@host extra=%E2%9C%93]",
+      "rust": {
+        "result": "accept",
+        "fields": {
+          "surface": "lore",
+          "subject": "goal:fix it",
+          "launcher": "handoff",
+          "parent": "claude:abc@host",
+          "extra": "✓"
+        }
+      },
+      "python": {
+        "result": "accept",
+        "fields": {
+          "surface": "lore",
+          "subject": "goal:fix it",
+          "launcher": "handoff",
+          "parent": "claude:abc@host",
+          "extra": "✓"
+        }
+      },
+      "divergence": null
+    },
+    {
+      "name": "literal_percent_is_encoded_once",
+      "input": "[harbor-launch v1 surface=bosun subject=none launcher=royal parent=t3:thread%2F1@host note=100%25]",
+      "rust": {
+        "result": "accept",
+        "fields": {
+          "surface": "bosun",
+          "subject": "none",
+          "launcher": "royal",
+          "parent": "t3:thread/1@host",
+          "note": "100%"
+        }
+      },
+      "python": {
+        "result": "accept",
+        "fields": {
+          "surface": "bosun",
+          "subject": "none",
+          "launcher": "royal",
+          "parent": "t3:thread/1@host",
+          "note": "100%"
+        }
+      },
+      "divergence": null
+    },
+    {
+      "name": "first_stamp_wins",
+      "input": "[harbor-launch v1 surface=bosun subject=none launcher=royal]\n[harbor-launch v1 surface=lore subject=none launcher=handoff]",
+      "rust": {
+        "result": "accept",
+        "fields": {
+          "surface": "bosun",
+          "subject": "none",
+          "launcher": "royal"
+        }
+      },
+      "python": {
+        "result": "accept",
+        "fields": {
+          "surface": "bosun",
+          "subject": "none",
+          "launcher": "royal"
+        }
+      },
+      "divergence": null
+    },
+    {
+      "name": "mid_line_stamp_is_ignored",
+      "input": "see [harbor-launch v1 surface=bosun subject=none launcher=royal] in prose",
+      "rust": {
+        "result": "reject"
+      },
+      "python": {
+        "result": "reject"
+      },
+      "divergence": null
+    },
+    {
+      "name": "line_start_stamp_after_mid_line_example",
+      "input": "see [harbor-launch v1 surface=quoted]\n[harbor-launch v1 surface=real subject=none launcher=royal]",
+      "rust": {
+        "result": "accept",
+        "fields": {
+          "surface": "real",
+          "subject": "none",
+          "launcher": "royal"
+        }
+      },
+      "python": {
+        "result": "accept",
+        "fields": {
+          "surface": "real",
+          "subject": "none",
+          "launcher": "royal"
+        }
+      },
+      "divergence": null
+    },
+    {
+      "name": "stamp_after_telepathica_header",
+      "input": "[telepathica] Message m_1 (handoff) from claude:x@h.\n[harbor-launch v1 surface=lore subject=none launcher=handoff]",
+      "rust": {
+        "result": "accept",
+        "fields": {
+          "surface": "lore",
+          "subject": "none",
+          "launcher": "handoff"
+        }
+      },
+      "python": {
+        "result": "accept",
+        "fields": {
+          "surface": "lore",
+          "subject": "none",
+          "launcher": "handoff"
+        }
+      },
+      "divergence": null
+    },
+    {
+      "name": "stamp_within_window",
+      "input": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n[harbor-launch v1 surface=bosun subject=none launcher=royal]",
+      "rust": {
+        "result": "accept",
+        "fields": {
+          "surface": "bosun",
+          "subject": "none",
+          "launcher": "royal"
+        }
+      },
+      "python": {
+        "result": "accept",
+        "fields": {
+          "surface": "bosun",
+          "subject": "none",
+          "launcher": "royal"
+        }
+      },
+      "divergence": null
+    },
+    {
+      "name": "window_boundary_excludes_stamp_after_4000_chars",
+      "input": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n[harbor-launch v1 surface=bosun subject=none launcher=royal]",
+      "rust": {
+        "result": "reject"
+      },
+      "python": {
+        "result": "reject"
+      },
+      "divergence": null
+    },
+    {
+      "name": "duplicate_key",
+      "input": "[harbor-launch v1 surface=bosun surface=lore subject=none launcher=royal]",
+      "rust": {
+        "result": "accept",
+        "fields": {
+          "surface": "lore",
+          "subject": "none",
+          "launcher": "royal"
+        }
+      },
+      "python": {
+        "result": "reject"
+      },
+      "divergence": "rust_only"
+    },
+    {
+      "name": "malformed_percent_escape",
+      "input": "[harbor-launch v1 surface=bosun subject=none launcher=royal extra=%GG]",
+      "rust": {
+        "result": "accept",
+        "fields": {
+          "surface": "bosun",
+          "subject": "none",
+          "launcher": "royal",
+          "extra": "%GG"
+        }
+      },
+      "python": {
+        "result": "reject"
+      },
+      "divergence": "rust_only"
+    },
+    {
+      "name": "invalid_utf8_percent_escape",
+      "input": "[harbor-launch v1 surface=bosun subject=none launcher=royal extra=%FF]",
+      "rust": {
+        "result": "accept",
+        "fields": {
+          "surface": "bosun",
+          "subject": "none",
+          "launcher": "royal",
+          "extra": "%FF"
+        }
+      },
+      "python": {
+        "result": "reject"
+      },
+      "divergence": "rust_only"
+    },
+    {
+      "name": "missing_required_field",
+      "input": "[harbor-launch v1 surface=bosun subject=none]",
+      "rust": {
+        "result": "accept",
+        "fields": {
+          "surface": "bosun",
+          "subject": "none"
+        }
+      },
+      "python": {
+        "result": "reject"
+      },
+      "divergence": "rust_only"
+    },
+    {
+      "name": "invalid_surface_format",
+      "input": "[harbor-launch v1 surface=Bosun subject=none launcher=royal]",
+      "rust": {
+        "result": "accept",
+        "fields": {
+          "surface": "Bosun",
+          "subject": "none",
+          "launcher": "royal"
+        }
+      },
+      "python": {
+        "result": "reject"
+      },
+      "divergence": "rust_only"
+    },
+    {
+      "name": "malformed_first_candidate_blocks_later_stamp",
+      "input": "[harbor-launch v2 surface=bad]\n[harbor-launch v1 surface=bosun subject=none launcher=royal]",
+      "rust": {
+        "result": "accept",
+        "fields": {
+          "surface": "bosun",
+          "subject": "none",
+          "launcher": "royal"
+        }
+      },
+      "python": {
+        "result": "reject"
+      },
+      "divergence": "rust_only"
+    },
+    {
+      "name": "unsupported_version",
+      "input": "[harbor-launch v2 surface=bosun subject=none launcher=royal]",
+      "rust": {
+        "result": "reject"
+      },
+      "python": {
+        "result": "reject"
+      },
+      "divergence": null
+    },
+    {
+      "name": "empty_stamp",
+      "input": "[harbor-launch v1]",
+      "rust": {
+        "result": "reject"
+      },
+      "python": {
+        "result": "reject"
+      },
+      "divergence": null
+    },
+    {
+      "name": "empty_value",
+      "input": "[harbor-launch v1 surface= subject=none launcher=royal]",
+      "rust": {
+        "result": "reject"
+      },
+      "python": {
+        "result": "reject"
+      },
+      "divergence": null
+    },
+    {
+      "name": "uppercase_key",
+      "input": "[harbor-launch v1 Surface=bosun subject=none launcher=royal]",
+      "rust": {
+        "result": "reject"
+      },
+      "python": {
+        "result": "reject"
+      },
+      "divergence": null
+    },
+    {
+      "name": "unencoded_space_in_value",
+      "input": "[harbor-launch v1 surface=bosun subject=case:bad value launcher=royal]",
+      "rust": {
+        "result": "reject"
+      },
+      "python": {
+        "result": "reject"
+      },
+      "divergence": null
+    },
+    {
+      "name": "missing_closing_bracket",
+      "input": "[harbor-launch v1 surface=bosun subject=none launcher=royal",
+      "rust": {
+        "result": "reject"
+      },
+      "python": {
+        "result": "reject"
+      },
+      "divergence": null
+    }
+  ]
+}
