@@ -56,7 +56,7 @@ property fails. No baseline findings are expected.
 
 ## What the model covers
 
-Sync commit: `464ce9911b8c8a2eea9bed441c8bf10f041516f6`.
+Sync commit: `221741380c965ddf92d7ea3aadd016c4e4284906`.
 Move it forward only after confirming that the generators and expectations
 still describe the covered code. The code-level harness is
 `tests/commit_evidence_properties.rs`; there is no separate state-machine model.
@@ -70,9 +70,11 @@ still describe the covered code. The code-level harness is
 | Query 8–40 characters to resolve the first collision member | `Repository::new`, full-SHA resolution and metadata lookup |
 
 `model/source.json` binds `src/evidence.rs`, `docs/commit-evidence.md`, the
-harness, Cargo.toml and Cargo.lock. Unknown edits stop with SOURCE DRIFT.
-It also recognizes three exact real-source mutations so they run the same
-properties and fail behaviorally. These fingerprints detect drift, not security
+harness, Cargo.toml and Cargo.lock. Before Cargo starts, the checker reports
+every changed file and stale mutation fingerprint together as SOURCE DRIFT.
+For a recognized mutation, it reverses the edit in memory to verify the baseline
+and regenerate all three fingerprints. Cargo tests the mutated file on disk.
+These fingerprints detect drift, not security
 custody. The CLI also executes adapters, search and core code; their behavior
 is exercised but their source is outside this target's binding.
 

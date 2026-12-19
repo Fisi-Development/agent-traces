@@ -1,14 +1,14 @@
 {
   "files": {
-    "src/evidence.rs": "80d4c8a2f00e9c3e0a51201baaa1d4bb623a685f4acc29b7be991fe82e61a965",
+    "src/evidence.rs": "720cdce132be4252634e216e3ee23e9df94702df02b5d4794eb2cce37b3b8169",
     "docs/commit-evidence.md": "bacc5a8899cdbad75534e0155b1ad608e4a6629b13fc5dc7dc0e95ce2205e069",
     "tests/commit_evidence_properties.rs": "a8ef4ec123f2ed004abc03ca4c35d1d85af796b4215ae99fd47a1f6b48880d88",
-    "Cargo.toml": "fc98ac3a1fe255f7b6265e49233fe9868007f425d587d4c7bb48ed5c9c49acf0",
-    "Cargo.lock": "d87cc1ae8d1ca574a45e756463401e00ce3f7a6958a0770cb35a722adf44b8fa"
+    "Cargo.toml": "80f96577837c1dc0ffe8237c3ccde6b6519eb3dcceeac094c1452acbbcdd7a0a",
+    "Cargo.lock": "af318d4177e800f1d346ec57978fed7116cd5f2c2c462b2779d90485c41dfb05"
   },
   "mutations": {
-    "501e9610020a8fa201eb558ab3e8e7b71485e44a32076ce3f4cb965e6c610c83": "HexSubstring",
-    "bea5875a51b9dad8c3111716902cb72894d8affca35ed1133ae42fd97ef4e637": "ShortToken",
-    "ce66a40d9cc773a6f9acb5406db656079454c697963ee09565f04f10957f5941": "ResolveAmbiguous"
+    "bc84f6433516cc755ae1e32e3c6fb6b51de908cd5d10b6953acc8942a0653955": "HexSubstring",
+    "20e4a00fea58a891836930c67b460a3582c9e98cf88acc158d75352e36b9750c": "ShortToken",
+    "e4ff29fbce14de14bbc28ac80ae1f1fb273548a9258318a22a5ae1871076f669": "ResolveAmbiguous"
   }
 }
