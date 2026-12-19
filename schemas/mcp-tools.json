@@ -12,7 +12,7 @@
             "company",
             "fleet"
           ],
-          "description": "personal, company or fleet"
+          "description": "personal: personal sessions; company: company sessions; fleet: only rows tagged fleet (centrally, sync_receipts and sealed_months). Fleet is not personal plus company: count sessions in each separately."
         }
       },
       "additionalProperties": false
@@ -55,7 +55,7 @@
             "company",
             "fleet"
           ],
-          "description": "personal, company or fleet"
+          "description": "personal: personal sessions; company: company sessions; fleet: only rows tagged fleet (centrally, sync_receipts and sealed_months). Fleet is not personal plus company: count sessions in each separately."
         }
       },
       "additionalProperties": false
@@ -95,7 +95,7 @@
             "company",
             "fleet"
           ],
-          "description": "personal, company or fleet"
+          "description": "personal: personal sessions; company: company sessions; fleet: only rows tagged fleet (centrally, sync_receipts and sealed_months). Fleet is not personal plus company: count sessions in each separately."
         }
       },
       "additionalProperties": false,
@@ -140,7 +140,7 @@
             "company",
             "fleet"
           ],
-          "description": "personal, company or fleet"
+          "description": "personal: personal sessions; company: company sessions; fleet: only rows tagged fleet (centrally, sync_receipts and sealed_months). Fleet is not personal plus company: count sessions in each separately."
         }
       },
       "additionalProperties": false,
@@ -170,7 +170,7 @@
             "company",
             "fleet"
           ],
-          "description": "personal, company or fleet"
+          "description": "personal: personal sessions; company: company sessions; fleet: only rows tagged fleet (centrally, sync_receipts and sealed_months). Fleet is not personal plus company: count sessions in each separately."
         }
       },
       "additionalProperties": false,
