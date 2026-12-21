@@ -2,9 +2,7 @@
   "files": {
     "src/evidence.rs": "720cdce132be4252634e216e3ee23e9df94702df02b5d4794eb2cce37b3b8169",
     "docs/commit-evidence.md": "bacc5a8899cdbad75534e0155b1ad608e4a6629b13fc5dc7dc0e95ce2205e069",
-    "tests/commit_evidence_properties.rs": "a8ef4ec123f2ed004abc03ca4c35d1d85af796b4215ae99fd47a1f6b48880d88",
-    "Cargo.toml": "0d5291191153ade6393eecfa5fec95af061388bc54bfc6922a6a2d383bc632c1",
-    "Cargo.lock": "ef289d656995535114e7a1e4b7538e9829e1af33261bb6fbe6e133fee555e7af"
+    "tests/commit_evidence_properties.rs": "a8ef4ec123f2ed004abc03ca4c35d1d85af796b4215ae99fd47a1f6b48880d88"
   },
   "mutations": {
     "bc84f6433516cc755ae1e32e3c6fb6b51de908cd5d10b6953acc8942a0653955": "HexSubstring",

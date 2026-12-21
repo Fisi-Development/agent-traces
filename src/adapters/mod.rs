@@ -44,6 +44,14 @@ pub trait StoreAdapter {
     }
     fn where_info(&self, ctx: &Context) -> Result<Vec<Value>>;
 }
+
+pub(crate) fn parser_revision(harness: &str, expanded_antigravity: bool) -> &'static str {
+    match harness {
+        "claude" => claude::PARSER_REVISION,
+        "antigravity" if expanded_antigravity => "expanded:",
+        _ => "",
+    }
+}
 // The parent adds module declarations and registry after parallel adapters land.
 
 pub mod antigravity;

@@ -6,10 +6,11 @@
 //! `search_candidates` keeps, so it can replace the raw-file prefilter, which is
 //! only a superset of that rule. A file the index cannot vouch for is scanned raw.
 use crate::{
-    adapters::{antigravity, claude, codex, grok},
+    adapters::{antigravity, claude, codex, grok, parser_revision},
     context::Context,
     model::{Diagnostic, Event, Session},
     storage::jsonl,
+    traces_db,
     util::{event_text, s, sha256_hex},
 };
 use anyhow::Result;
@@ -275,12 +276,7 @@ impl Index {
         // midway rolls back and the next open sees the same mismatch again.
         let tx = conn.unchecked_transaction()?;
         let has = |table: &str, column: &str| -> bool {
-            tx.query_row(
-                &format!("SELECT count(*) > 0 FROM pragma_table_info('{table}') WHERE name = ?1"),
-                [column],
-                |r| r.get(0),
-            )
-            .unwrap_or(false)
+            traces_db::table_columns(&tx, table).is_ok_and(|columns| columns.contains(column))
         };
         let any_table: bool = tx
             .query_row(
@@ -407,7 +403,7 @@ impl Index {
         let mode = if harness == "claude" {
             format!(
                 "{}{}",
-                claude::PARSER_REVISION,
+                parser_revision("claude", false),
                 if compressed { "full" } else { "append" }
             )
         } else if compressed {

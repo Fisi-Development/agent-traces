@@ -1,6 +1,6 @@
 //! A normalized store for sync, query, and export.
 use crate::{
-    adapters::{StoreAdapter, antigravity, claude, codex, grok, t3::T3},
+    adapters::{StoreAdapter, antigravity, claude, codex, grok, parser_revision, t3::T3},
     context::Context,
     core,
     model::{Event, Session},
@@ -107,6 +107,14 @@ pub(crate) fn table_columns(con: &Connection, table: &str) -> Result<HashSet<Str
     .into_iter()
     .filter_map(|row| opt_s(&row, "name"))
     .collect())
+}
+
+pub(crate) fn table_column_types(con: &Connection, table: &str) -> Result<Vec<Value>> {
+    sqlite::query(
+        con,
+        "select name,type from pragma_table_info(?) order by cid",
+        &[json!(table)],
+    )
 }
 
 pub(crate) fn has_session_skills_source(con: &Connection) -> bool {
@@ -539,7 +547,11 @@ impl SyncCache {
         };
         if cached.mark.mode != "jsonl"
             || cached.mark.offset != stamp.size
-            || !revision_matches(&cached.mark.version, claude::PARSER_REVISION, "claude")
+            || !revision_matches(
+                &cached.mark.version,
+                parser_revision("claude", false),
+                "claude",
+            )
             || !self.owner_ok_strict(key, cached)
         {
             return StatSkipCheck::NoSkip;
@@ -2713,11 +2725,7 @@ fn check_fast_skip(
         .then(|| antigravity::full_transcript(&source))
         .flatten();
     let base_version = latest_source(row, transcript.as_deref().filter(|_| mode == "compressed"))?;
-    let revision = match (harness, full_steps.as_deref()) {
-        ("claude", _) => claude::PARSER_REVISION,
-        ("antigravity", Some(_)) => "expanded:",
-        _ => "",
-    };
+    let revision = parser_revision(harness, full_steps.is_some());
     let started_at = parse_ts(&row["started"]).map(iso);
     let scope_changed = old_mark.scope != scope || old_mark.started_at != started_at;
     let defer = old_mark.mode == "replay" && replay.started.elapsed() >= replay.limit;
@@ -3033,11 +3041,7 @@ fn prepare_locked(
         .then(|| antigravity::full_transcript(&source))
         .flatten();
     let base_version = latest_source(row, transcript.as_deref().filter(|_| mode == "compressed"))?;
-    let revision = match (harness, full_steps.as_deref()) {
-        ("claude", _) => claude::PARSER_REVISION,
-        ("antigravity", Some(_)) => "expanded:",
-        _ => "",
-    };
+    let revision = parser_revision(harness, full_steps.is_some());
     let version = format!("{revision}{base_version}");
     let started_at = parse_ts(&row["started"]).map(iso);
     let scope_changed = old
@@ -4420,6 +4424,20 @@ mod tests {
         let mut ctx = Context::from_env();
         ctx.host_id = Some("pinned-host".into());
         assert_eq!(host(&ctx), "pinned-host");
+    }
+
+    #[test]
+    fn table_column_types_keeps_definition_order_and_types() {
+        let con = Connection::open_in_memory().unwrap();
+        con.execute_batch("create table sample(first TEXT, second INTEGER)")
+            .unwrap();
+        assert_eq!(
+            table_column_types(&con, "sample").unwrap(),
+            vec![
+                json!({"name": "first", "type": "TEXT"}),
+                json!({"name": "second", "type": "INTEGER"}),
+            ]
+        );
     }
 
     #[test]

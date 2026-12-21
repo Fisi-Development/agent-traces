@@ -69,8 +69,8 @@ still describe the covered code. The code-level harness is
 | Check ambiguous status, null oid, two candidates and abbrev_unique=false | `Repository::new`, `Repository::abbrev_unique`, `ClaimBuilder::claim` |
 | Query 8–40 characters to resolve the first collision member | `Repository::new`, full-SHA resolution and metadata lookup |
 
-`model/source.json` binds `src/evidence.rs`, `docs/commit-evidence.md`, the
-harness, Cargo.toml and Cargo.lock. Before Cargo starts, the checker reports
+`model/source.json` binds `src/evidence.rs`, `docs/commit-evidence.md` and the
+harness. Before Cargo starts, the checker reports
 every changed file and stale mutation fingerprint together as SOURCE DRIFT.
 For a recognized mutation, it reverses the edit in memory to verify the baseline
 and regenerate all three fingerprints. Cargo tests the mutated file on disk.
@@ -132,7 +132,7 @@ Not covered:
 ## When a change is intended
 
 Review the functions and documentation in the coverage table against the
-harness, then update the generators from the intended promise. Renew the five
+harness, then update the generators from the intended promise. Renew the three
 file hashes in `model/source.json` only after that review. Recompute mutation
 hashes by applying each exact replacement below to the new evidence.rs bytes;
 review each replacement still targets the intended guard. Rerun all verdicts

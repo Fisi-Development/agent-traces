@@ -1,17 +1,33 @@
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 #[test]
-fn adapters_use_sqlite_columns_helper() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/adapters");
+fn src_uses_sqlite_columns_helper() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let owner = manifest.join("src/traces_db.rs");
+    let mut stack = vec![manifest.join("src")];
     let mut hits = Vec::new();
-    for entry in fs::read_dir(&dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
-            continue;
-        }
-        let source = fs::read_to_string(&path).unwrap();
-        if source.contains("pragma_table_info") {
-            hits.push(path.file_name().unwrap().to_string_lossy().into_owned());
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path: PathBuf = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().and_then(|ext| ext.to_str()) != Some("rs") || path == owner {
+                continue;
+            }
+            let source = fs::read_to_string(&path).unwrap();
+            if source.contains("pragma_table_info") {
+                hits.push(
+                    path.strip_prefix(manifest)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                );
+            }
         }
     }
     hits.sort();

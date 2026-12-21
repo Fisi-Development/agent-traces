@@ -1,5 +1,5 @@
 //! Bounded SELECT access to the public projections of the local store.
-use crate::{storage::sqlite, traces_db};
+use crate::traces_db;
 use anyhow::{Result, bail, ensure};
 use rusqlite::{
     Connection, OpenFlags, PrepFlags,
@@ -588,7 +588,7 @@ pub(crate) fn search(con: &Connection, args: Search<'_>, bounds: Bounds) -> Resu
              ORDER BY e.ts DESC,e.event_key"
         }
         "memory_docs" => bail!(
-            "traces_search source \"memory_docs\" is retired; search live file-backed memory with `python3 tools/memory.py find <terms>` or lore_search"
+            "traces_search source \"memory_docs\" is retired; search live file-backed memory with `python3 tools/memory.py find <terms>` or use traces_search for sessions"
         ),
         _ => bail!("invalid search source"),
     };
@@ -606,11 +606,7 @@ pub(crate) fn describe(con: &Connection) -> Result<Value> {
         .iter()
         .chain(DERIVED_VIEWS.iter().map(|(view, _, _)| view))
         .map(|&table| {
-            let columns = sqlite::query(
-                con,
-                "SELECT name,type FROM pragma_table_info(?) ORDER BY cid",
-                &[json!(table)],
-            )?;
+            let columns = traces_db::table_column_types(con, table)?;
             Ok(json!({"name":table,"columns":columns}))
         })
         .collect::<Result<_>>()?;
@@ -640,5 +636,10 @@ mod tests {
             "{error}"
         );
         assert!(error.contains("tools/memory.py find"), "{error}");
+        assert!(error.contains("use traces_search for sessions"), "{error}");
+        assert!(
+            !error.contains("lore_search"),
+            "memory_docs retired message must not name lore_search; point to tools/memory.py find or traces_search: {error}"
+        );
     }
 }
