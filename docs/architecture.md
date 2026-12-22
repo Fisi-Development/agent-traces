@@ -7,10 +7,10 @@ cross-store discovery, T3 merging, resolution, and guarded artifact writes.
 coverage, diagnostics, and protected source paths.
 
 Each harness implements `StoreAdapter` under `src/adapters/`. Its interface covers
-homes, sessions, resolution, events, children, and store descriptions. The six
-adapters are Claude Code, Codex, T3 Code, OpenCode, Grok, and Antigravity.
-`core::adapters()` is their registry. The `live` and `usage` commands and the
-`--harness` help use it. Hermes remains unsupported.
+homes, sessions, resolution, events, children, and store descriptions. The seven
+adapters are Claude Code, Codex, T3 Code, OpenCode, Grok, Antigravity, and
+Hermes. `core::adapters()` is their registry. The `live` and `usage` commands
+and the `--harness` help use it.
 `storage/jsonl.rs` streams records; `storage/sqlite.rs` owns read-only SQLite
 opening and existing-WAL enforcement. Rusqlite bundles SQLite into the binary.
 

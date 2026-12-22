@@ -2,8 +2,8 @@
 
 # agent-traces
 
-Read coding-agent sessions across Claude Code, Codex, T3 Code, OpenCode, Grok and
-Antigravity with one native executable. SQLite is bundled. Running the executable
+Read coding-agent sessions across Claude Code, Codex, T3 Code, OpenCode, Grok,
+Antigravity and Hermes with one native executable. SQLite is bundled. Running the executable
 does not require Python, ripgrep, Cargo, or a separately installed SQLite.
 
 Every CLI command is implemented. Windows unit, schema, and golden parity
@@ -186,7 +186,7 @@ timestamps, parent thread and child thread, but never the task payload.
 | `failures` | Rank errors and user corrections |
 | `prompts` | Export user-typed turns as redacted JSON Lines |
 | `show ID` | Render a transcript or selected turns |
-| `usage [ID...] [--json]` | Per-session token usage, API calls and wall time for Claude, Codex, OpenCode and Antigravity, including T3 provider transcripts; with no ids, every session active in `--since` |
+| `usage [ID...] [--json]` | Per-session token usage, API calls and wall time for Claude, Codex, OpenCode, Antigravity and Hermes, including T3 provider transcripts; with no ids, every session active in `--since` |
 | `resolve ID` | Resolve full IDs and prefixes |
 | `tree ID` | List recorded child sessions |
 | `handoff ID` | Extract a handoff draft |
@@ -358,8 +358,6 @@ adds v1 threads from `state.sqlite` whose IDs are absent from v2. A v2 row takes
 precedence, including a deleted row. Machines with only v1 keep using the v1
 store. Provider session IDs resolve to their T3 thread, including IDs from
 previous provider threads in v2. `where` reports each store separately.
-
-Hermes has no adapter in this release.
 
 ## Verify
 
