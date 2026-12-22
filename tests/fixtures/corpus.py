@@ -10,7 +10,9 @@ EPOCH = 1790330400
 IDS = {"claude": "aaaaaaaa-1111-4111-8111-111111111111",
        "codex": "bbbbbbbb-2222-4222-8222-222222222222",
        "t3": "thread-fixture-333333", "opencode": "ses_fixture444444",
-       "grok": "grok-fixture-555555"}
+       "grok": "grok-fixture-555555",
+       "antigravity": "cccccccc-6666-4666-8666-666666666666",
+       "hermes": "hermes-fixture-777777"}
 
 
 def write_json(path, value):
@@ -30,6 +32,27 @@ def database(path, schema):
     con.execute("pragma journal_mode=WAL")  # Fixture creation only.
     con.executescript(schema)
     return con
+
+
+def opencode_schema():
+    path = Path(__file__).with_name("opencode_schema.sql")
+    if not path.is_file():
+        raise FileNotFoundError("build the OpenCode store from tests/fixtures/opencode_schema.sql")
+    return path.read_text(encoding="utf-8")
+
+
+def opencode_message(con, message_id, session_id, seq, kind, data, time_created):
+    con.execute(
+        "insert into session_message(id,session_id,seq,type,data,time_created) values (?,?,?,?,?,?)",
+        (message_id, session_id, seq, kind, json.dumps(data), time_created),
+    )
+
+
+def opencode_part(con, message_id, session_id, ordinal, data, time_created, time_updated):
+    con.execute(
+        "insert into session_part(message_id,session_id,ordinal,data,time_created,time_updated) values (?,?,?,?,?,?)",
+        (message_id, session_id, ordinal, json.dumps(data), time_created, time_updated),
+    )
 
 
 def create(home):
@@ -85,17 +108,46 @@ def create(home):
     con.execute("insert into provider_session_runtime values (?,?,?,?,?)", (IDS["t3"], "codex", "codex", json.dumps({"threadId": IDS["codex"]}), "running"))
     con.execute("insert into projection_thread_messages values (?,?,?,?)", (IDS["t3"], "user", prompt, TS))
     con.commit(); con.close()
-    con = database(home / ".local/share/opencode/opencode.db", """
-        create table session_v2(id text, parent_id text, directory text, title text, model text,
-          agent text, time_created integer, time_updated integer, time_archived integer);
-        create table session_message(session_id text, type text, data text, time_created integer, seq integer);
-    """)
+    con = database(home / ".local/share/opencode/opencode.db", opencode_schema())
     con.execute("insert into session_v2 values (?,?,?,?,?,?,?,?,?)", (IDS["opencode"], None, cwd, "OpenCode mailbox", '{"id":"fixture-model"}', "build", EPOCH * 1000, (EPOCH + 2) * 1000 + 172, None))
-    con.execute("insert into session_message values (?,?,?,?,?)", (IDS["opencode"], "user", json.dumps({"text": prompt}), EPOCH * 1000 + 435, 1))
+    opencode_message(con, "msg_fixture_user", IDS["opencode"], 1, "user", {"text": prompt}, EPOCH * 1000 + 435)
+    opencode_message(con, "msg_fixture_assistant", IDS["opencode"], 2, "assistant", {"model": {"id": "fixture-model"}, "content": []}, EPOCH * 1000 + 1000)
+    opencode_part(con, "msg_fixture_assistant", IDS["opencode"], 0, {"type": "text", "text": "Assistant reply from session_part."}, EPOCH * 1000 + 1000, EPOCH * 1000 + 1000)
     con.commit(); con.close()
     grok = home / ".grok/sessions/fixture" / IDS["grok"]
     write_json(grok / "summary.json", {"info": {"cwd": cwd}, "generated_title": "Grok mailbox", "created_at": TS, "last_active_at": "2026-09-25T10:00:03Z", "current_model_id": "fixture-model"})
     jsonl(grok / "chat_history.jsonl", [{"type": "user", "prompt_index": 0, "timestamp": TS, "content": "<runtime_info>ignored</runtime_info><user_query>" + prompt + "</user_query>"}])
+    antigravity = home / ".gemini/antigravity-cli"
+    ag_logs = antigravity / "brain" / IDS["antigravity"] / ".system_generated/logs"
+    con = database(antigravity / "conversation_summaries.db", """
+        create table conversation_summaries(conversation_id text primary key, title text, preview text,
+          workspace_uris text, last_modified_time text, parent_conversation_id text, status text);
+    """)
+    con.execute("insert into conversation_summaries values (?,?,?,?,?,?,?)", (
+        IDS["antigravity"], "Antigravity mailbox", "", json.dumps(["file://" + cwd]),
+        "2026-09-25T10:00:04Z", "", "DONE"))
+    con.commit(); con.close()
+    jsonl(ag_logs / "transcript.jsonl", [
+        {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": TS,
+         "content": "<USER_REQUEST>\n" + prompt + "\n</USER_REQUEST>"},
+        {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": "2026-09-25T10:00:04Z",
+         "model": "fixture-model", "content": "Mailbox fixed."},
+    ])
+    con = database(home / ".hermes/state.db", """
+        create table sessions(id text primary key, started_at real, title text, parent_session_id text,
+          origin_json text, input_tokens integer, output_tokens integer, time_updated real,
+          git_repo_root text, cwd text, model text, archived integer, git_branch text);
+        create table messages(id integer primary key, session_id text, role text, timestamp real,
+          content text, tool_calls text, tool_call_id text, tool_name text, is_error integer);
+    """)
+    con.execute("insert into sessions values (?,?,?,?,?,?,?,?,?,?,?,?,?)", (
+        IDS["hermes"], EPOCH, "Hermes mailbox", None, None, 0, 0, EPOCH + 5,
+        cwd, cwd, "fixture-model", 0, "fixture"))
+    con.execute("insert into messages values (?,?,?,?,?,?,?,?,?)", (
+        1, IDS["hermes"], "user", EPOCH + 1, prompt, None, None, None, 0))
+    con.execute("insert into messages values (?,?,?,?,?,?,?,?,?)", (
+        2, IDS["hermes"], "assistant", EPOCH + 4, "Mailbox fixed.", None, None, None, 0))
+    con.commit(); con.close()
     # Nothing the fixture writes keeps the time of the run.
     for path in home.rglob("*"):
         if path.is_file():

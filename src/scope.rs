@@ -447,6 +447,8 @@ mod tests {
     struct Cases {
         #[serde(default)]
         case: Vec<Case>,
+        #[serde(default)]
+        reject: Vec<Reject>,
     }
 
     #[derive(Deserialize)]
@@ -460,6 +462,30 @@ mod tests {
         #[serde(default)]
         branch: String,
         scope: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Reject {
+        #[serde(default)]
+        pattern: Option<String>,
+        #[serde(default)]
+        nest_depth: Option<usize>,
+        #[serde(default)]
+        zero_count: Option<usize>,
+    }
+
+    impl Reject {
+        fn pattern(&self) -> String {
+            match (&self.pattern, self.nest_depth, self.zero_count) {
+                (Some(pattern), None, None) => pattern.clone(),
+                (None, Some(depth), None) => {
+                    format!("{}a{}", "(".repeat(depth), ")".repeat(depth))
+                }
+                (None, None, Some(count)) => format!("^demo/a{{{}1}}$", "0".repeat(count)),
+                _ => panic!("reject entry needs exactly one of pattern, nest_depth, zero_count"),
+            }
+        }
     }
 
     #[test]
@@ -490,8 +516,29 @@ mod tests {
         let config = ScopeConfig::from_toml(&scope_toml)
             .expect("ops/traces/scope.toml must compile with the Rust regex crate");
         let cases: Cases = toml::from_str(&scope_cases).expect("parse ops/traces/scope-cases.toml");
-        assert!(!cases.case.is_empty(), "scope-cases.toml carries no cases");
-        for case in cases.case {
+        let Cases {
+            case: classify_cases,
+            reject: reject_cases,
+        } = cases;
+        assert!(
+            !classify_cases.is_empty(),
+            "scope-cases.toml carries no cases"
+        );
+        assert!(
+            !reject_cases.is_empty(),
+            "scope-cases.toml carries no reject entries"
+        );
+        for reject in reject_cases {
+            let pattern = reject.pattern();
+            let bad = format!(
+                "schema = 1\ndefault = \"unknown\"\n[[rule]]\nscope = \"personal\"\nrepo = ['{pattern}']\n"
+            );
+            assert!(
+                ScopeConfig::from_toml(&bad).is_err(),
+                "expected Rust ScopeConfig to reject {pattern}"
+            );
+        }
+        for case in classify_cases {
             assert!(
                 super::valid(&case.scope),
                 "{}: unknown scope {}",
@@ -565,58 +612,6 @@ repo = ['^example/..$']
             two_dots_cfg.classify(&json!({"repo": "example/é"})),
             "unknown"
         );
-        for rejected in [
-            "(?x:^demo/[I ]x$)",
-            "(?x)^[^IĀ - ſ]$",
-            "^demo/[ab&&bc]$",
-            "^demo/[^ab&&bc]$",
-            "^demo/[[ab]&&[bc]]$",
-            "^demo/[[a-z]--[i]]$",
-            "^demo/[[a-z]~~[i]]$",
-            "^demo/[a-z--i]$",
-            "^demo/[a-z~~i]$",
-            "^demo/a{ 2}$",
-            "^demo/a{,2}$",
-            r"^\p{Greek}$",
-            "^demo/Ᲊ$",
-            "^example/[é]$",
-            r"^\x80$",
-            r"^demo/[\111]$",
-            r"^demo/[\141]$",
-            "(?<repo>demo)/",
-            "^demo/(?i)a$",
-            "^/demo/.(?s)a$",
-            "^demo/a**$",
-            "^demo/a*{2}$",
-            "^demo/a{2}{3}$",
-            "^demo/a{2}?{3}$",
-            "^demo/a*??$",
-            "(?ii:^demo/a$)",
-            "(?ii)^demo/a$",
-            "(?i-i:^demo/a$)",
-            "(?-:^demo/a$)",
-            "(?i-:^demo/a$)",
-            r"^demo/\<a\>$",
-            r"^demo/\>a$",
-            "^*demo$",
-            "^demo$*",
-            "(?P<a.b>demo)",
-            "^demo/a{100000}$",
-            "(?)",
-            "^demo/a{0001}$",
-            "(((((((((((((((((a)))))))))))))))))",
-            "((a{20}){20}){20}",
-            "((................){10}){100}",
-            "((......................................................................................................................................................){10}){10}",
-        ] {
-            let bad = format!(
-                "schema = 1\ndefault = \"unknown\"\n[[rule]]\nscope = \"personal\"\nrepo = ['{rejected}']\n"
-            );
-            assert!(
-                ScopeConfig::from_toml(&bad).is_err(),
-                "expected Rust ScopeConfig to reject {rejected}"
-            );
-        }
         let field_budget_over = format!(
             "schema = 1\ndefault = \"unknown\"\n[[rule]]\nscope = \"personal\"\nrepo = ['({d}){{9}}', '({d}){{9}}', '({d}){{9}}']\n",
             d = ".".repeat(100)

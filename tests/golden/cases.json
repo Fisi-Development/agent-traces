@@ -4,7 +4,7 @@
       "where"
     ],
     "exit": 0,
-    "expected": "Stores on this machine (newest = latest activity, local time):\n\nclaude   LIVE  ~/.claude                                    sessions=1     newest=2026-09-25 10:00\n         index: projects/<cwd-slug>/<session>.jsonl (no index; scan files)\n         notes: history.jsonl is a typed-prompt log only (misses SDK/T3/subagent prompts)\ncodex    LIVE  ~/.codex                                     sessions=1     newest=2026-09-25 10:00\n         index: state_5.sqlite threads (sessions/ + archived_sessions/ rollouts)\nt3       LIVE  ~/.t3/userdata/state.sqlite                  sessions=2     newest=2026-09-25 10:00\n         index: projection_threads + provider_session_runtime.resume_cursor_json\n         notes: provider instances: \nopencode LIVE  ~/.local/share/opencode/opencode.db          sessions=1     newest=2026-09-25 10:00\n         index: session_v2 + session_message + session_part (not the storage/ json tree, not v1 tables)\ngrok     LIVE  ~/.grok/sessions                             sessions=1     newest=2026-09-25 10:00\n         index: sessions/<urlencoded cwd>/<id>/summary.json + chat_history.jsonl\n         notes: session_search.sqlite is stale; subagents run inline (spawn_subagent tool calls)\n\nNot adapted (read by hand if needed):\n  cursor       ~/Library/Application Support/Cursor/User/globalStorage/state.vscdb  (cursorDiskKV composerData:*/bubbleId:*; no adapter)\n  cursor-agent ~/.cursor/projects/*/agent-transcripts  (jsonl; no adapter)\n  gemini       ~/.gemini/tmp/*/chats  (session-*.json; no adapter)\n  context-mode ~/.claude*/context-mode/sessions, ~/.codex/context-mode/sessions  (sidecar index of prompts/decisions, not transcripts; session ids match the harness)\n",
+    "expected": "Stores on this machine (newest = latest activity, local time):\n\nclaude   LIVE  ~/.claude                                    sessions=1     newest=2026-09-25 10:00\n         index: projects/<cwd-slug>/<session>.jsonl (no index; scan files)\n         notes: history.jsonl is a typed-prompt log only (misses SDK/T3/subagent prompts)\ncodex    LIVE  ~/.codex                                     sessions=1     newest=2026-09-25 10:00\n         index: state_5.sqlite threads (sessions/ + archived_sessions/ rollouts)\nt3       LIVE  ~/.t3/userdata/state.sqlite                  sessions=2     newest=2026-09-25 10:00\n         index: projection_threads + provider_session_runtime.resume_cursor_json\n         notes: provider instances: \nopencode LIVE  ~/.local/share/opencode/opencode.db          sessions=1     newest=2026-09-25 10:00\n         index: session_v2 + session_message + session_part (not the storage/ json tree, not v1 tables)\ngrok     LIVE  ~/.grok/sessions                             sessions=1     newest=2026-09-25 10:00\n         index: sessions/<urlencoded cwd>/<id>/summary.json + chat_history.jsonl\n         notes: session_search.sqlite is stale; subagents run inline (spawn_subagent tool calls)\nantigravity LIVE  ~/.gemini/antigravity-cli                    sessions=1     newest=2026-09-25 10:00\n         index: conversation_summaries.db + brain/<id>/.system_generated/logs/transcript.jsonl\n         notes: 0 .pb-only conversation(s) excluded (no JSONL transcript); subagents link via parent_conversation_id\nhermes   LIVE  ~/.hermes/state.db                           sessions=1     newest=2026-09-25 10:00\n         index: sessions + messages (imported provider transcripts skipped)\n\nNot adapted (read by hand if needed):\n  cursor       ~/Library/Application Support/Cursor/User/globalStorage/state.vscdb  (cursorDiskKV composerData:*/bubbleId:*; no adapter)\n  cursor-agent ~/.cursor/projects/*/agent-transcripts  (jsonl; no adapter)\n  gemini       ~/.gemini/tmp/*/chats  (session-*.json; no adapter)\n  context-mode ~/.claude*/context-mode/sessions, ~/.codex/context-mode/sessions  (sidecar index of prompts/decisions, not transcripts; session ids match the harness)\n",
     "id": "where",
     "kind": "text"
   },
@@ -16,6 +16,53 @@
     ],
     "exit": 0,
     "expected": [
+      {
+        "archived": false,
+        "branch": "fixture",
+        "cache_read_tokens": null,
+        "cache_write_tokens": null,
+        "calls": null,
+        "cwd": "<HOME>/project",
+        "harness": "hermes",
+        "home": "~/.hermes",
+        "id": "hermes-fixture-777777",
+        "input_tokens": 0,
+        "kind": "main",
+        "launch_launcher": null,
+        "launch_parent": null,
+        "launch_subject": null,
+        "launch_surface": null,
+        "model": "fixture-model",
+        "output_tokens": 0,
+        "parent": null,
+        "path": "~/.hermes/state.db#session=hermes-fixture-777777",
+        "reasoning_tokens": null,
+        "repo": "project",
+        "started": "2026-09-25T10:00:00+00:00",
+        "title": "Hermes mailbox",
+        "updated": "2026-09-25T10:00:05+00:00"
+      },
+      {
+        "branch": null,
+        "cwd": "<HOME>/project",
+        "first_prompt": "Repair mailbox routing for café FIX-42",
+        "harness": "antigravity",
+        "home": "~/.gemini/antigravity-cli",
+        "id": "cccccccc-6666-4666-8666-666666666666",
+        "kind": "main",
+        "launch_launcher": null,
+        "launch_parent": null,
+        "launch_subject": null,
+        "launch_surface": null,
+        "model": "fixture-model",
+        "originator": null,
+        "parent": null,
+        "path": "<HOME>/.gemini/antigravity-cli/brain/cccccccc-6666-4666-8666-666666666666/.system_generated/logs/transcript.jsonl",
+        "started": "2026-09-25T10:00:00+00:00",
+        "status": "DONE",
+        "title": "Antigravity mailbox",
+        "updated": "2026-09-25T10:00:04+00:00"
+      },
       {
         "branch": null,
         "cwd": "<HOME>/project",
@@ -116,6 +163,53 @@
     "exit": 0,
     "expected": [
       {
+        "archived": false,
+        "branch": "fixture",
+        "cache_read_tokens": null,
+        "cache_write_tokens": null,
+        "calls": null,
+        "cwd": "<HOME>/project",
+        "harness": "hermes",
+        "home": "~/.hermes",
+        "id": "hermes-fixture-777777",
+        "input_tokens": 0,
+        "kind": "main",
+        "launch_launcher": null,
+        "launch_parent": null,
+        "launch_subject": null,
+        "launch_surface": null,
+        "model": "fixture-model",
+        "output_tokens": 0,
+        "parent": null,
+        "path": "~/.hermes/state.db#session=hermes-fixture-777777",
+        "reasoning_tokens": null,
+        "repo": "project",
+        "started": "2026-09-25T10:00:00+00:00",
+        "title": "Hermes mailbox",
+        "updated": "2026-09-25T10:00:05+00:00"
+      },
+      {
+        "branch": null,
+        "cwd": "<HOME>/project",
+        "first_prompt": "Repair mailbox routing for café FIX-42",
+        "harness": "antigravity",
+        "home": "~/.gemini/antigravity-cli",
+        "id": "cccccccc-6666-4666-8666-666666666666",
+        "kind": "main",
+        "launch_launcher": null,
+        "launch_parent": null,
+        "launch_subject": null,
+        "launch_surface": null,
+        "model": "fixture-model",
+        "originator": null,
+        "parent": null,
+        "path": "<HOME>/.gemini/antigravity-cli/brain/cccccccc-6666-4666-8666-666666666666/.system_generated/logs/transcript.jsonl",
+        "started": "2026-09-25T10:00:00+00:00",
+        "status": "DONE",
+        "title": "Antigravity mailbox",
+        "updated": "2026-09-25T10:00:04+00:00"
+      },
+      {
         "branch": null,
         "cwd": "<HOME>/project",
         "first_prompt": null,
@@ -215,7 +309,7 @@
     "exit": 0,
     "expected": [
       {
-        "_score": 0.94,
+        "_score": 0.88,
         "agent_type": null,
         "branch": "fixture",
         "cwd": "<HOME>/project",
@@ -249,7 +343,36 @@
         "updated": "2026-09-25T10:00:00+00:00"
       },
       {
-        "_score": 0.71,
+        "_score": 0.68,
+        "branch": null,
+        "cwd": "<HOME>/project",
+        "first_prompt": "Repair mailbox routing for café FIX-42",
+        "harness": "antigravity",
+        "hits": [
+          {
+            "role": "prompt",
+            "snippet": "Repair mailbox routing for café FIX-42",
+            "ts": "2026-09-25T10:00:00+00:00"
+          }
+        ],
+        "home": "~/.gemini/antigravity-cli",
+        "id": "cccccccc-6666-4666-8666-666666666666",
+        "kind": "main",
+        "launch_launcher": null,
+        "launch_parent": null,
+        "launch_subject": null,
+        "launch_surface": null,
+        "model": "fixture-model",
+        "originator": null,
+        "parent": null,
+        "path": "<HOME>/.gemini/antigravity-cli/brain/cccccccc-6666-4666-8666-666666666666/.system_generated/logs/transcript.jsonl",
+        "started": "2026-09-25T10:00:00+00:00",
+        "status": "DONE",
+        "title": "Antigravity mailbox",
+        "updated": "2026-09-25T10:00:04+00:00"
+      },
+      {
+        "_score": 0.66,
         "branch": null,
         "cwd": "<HOME>/project",
         "first_prompt": null,
@@ -277,7 +400,7 @@
         "updated": "2026-09-25T10:00:03+00:00"
       },
       {
-        "_score": 0.71,
+        "_score": 0.66,
         "archived": false,
         "branch": null,
         "cwd": "<HOME>/project",
@@ -305,7 +428,7 @@
         "updated": "2026-09-25T10:00:02.172000+00:00"
       },
       {
-        "_score": 0.5,
+        "_score": 0.48,
         "archived": false,
         "branch": "fixture",
         "cwd": "<HOME>/project",
@@ -354,7 +477,7 @@
     "exit": 0,
     "expected": [
       {
-        "_score": 1.33,
+        "_score": 1.22,
         "agent_type": null,
         "branch": "fixture",
         "cwd": "<HOME>/project",
@@ -388,7 +511,7 @@
         "updated": "2026-09-25T10:00:00+00:00"
       },
       {
-        "_score": 0.66,
+        "_score": 0.61,
         "archived": false,
         "branch": "fixture",
         "cwd": "<HOME>/project",
@@ -421,7 +544,7 @@
         "updated": "2026-09-25T10:00:01+00:00"
       },
       {
-        "_score": 0.84,
+        "_score": 0.77,
         "branch": null,
         "cwd": "<HOME>/project",
         "first_prompt": null,
@@ -449,7 +572,36 @@
         "updated": "2026-09-25T10:00:03+00:00"
       },
       {
-        "_score": 0.84,
+        "_score": 0.81,
+        "branch": null,
+        "cwd": "<HOME>/project",
+        "first_prompt": "Repair mailbox routing for café FIX-42",
+        "harness": "antigravity",
+        "hits": [
+          {
+            "role": "prompt",
+            "snippet": "Repair mailbox routing for café FIX-42",
+            "ts": "2026-09-25T10:00:00+00:00"
+          }
+        ],
+        "home": "~/.gemini/antigravity-cli",
+        "id": "cccccccc-6666-4666-8666-666666666666",
+        "kind": "main",
+        "launch_launcher": null,
+        "launch_parent": null,
+        "launch_subject": null,
+        "launch_surface": null,
+        "model": "fixture-model",
+        "originator": null,
+        "parent": null,
+        "path": "<HOME>/.gemini/antigravity-cli/brain/cccccccc-6666-4666-8666-666666666666/.system_generated/logs/transcript.jsonl",
+        "started": "2026-09-25T10:00:00+00:00",
+        "status": "DONE",
+        "title": "Antigravity mailbox",
+        "updated": "2026-09-25T10:00:04+00:00"
+      },
+      {
+        "_score": 0.77,
         "archived": false,
         "branch": null,
         "cwd": "<HOME>/project",
@@ -543,7 +695,7 @@
       "-1"
     ],
     "exit": 0,
-    "expected": "2026-09-25 10:00  claude   ~/.claude          aaaaaaaa-1111-4111-8111-111111111111\n    ~/project  Mailbox routing  <score 0.9, match in title>\n      09-25 10:00 prompt    Repair mailbox routing for café FIX-42\n      (+3 more hits)\n2026-09-25 10:00  grok     ~/.grok            grok-fixture-555555\n    ~/project  Grok mailbox  <score 0.7, match in title>\n      (+2 more hits)\n2026-09-25 10:00  opencode ~/.local/share/opencode ses_fixture444444\n    ~/project  OpenCode mailbox  <score 0.7, match in title>\n      (+2 more hits)\n2026-09-25 10:00  codex    ~/.codex           bbbbbbbb-2222-4222-8222-222222222222\n    ~/project  Home session  [t3=thread-second-fixture]  <score 0.5, match in first prompt>\n      (+2 more hits)\n",
+    "expected": "2026-09-25 10:00  claude   ~/.claude          aaaaaaaa-1111-4111-8111-111111111111\n    ~/project  Mailbox routing  <score 0.9, match in title>\n      09-25 10:00 prompt    Repair mailbox routing for café FIX-42\n      (+3 more hits)\n2026-09-25 10:00  antigravity ~/.gemini/antigravity-cli cccccccc-6666-4666-8666-666666666666\n    ~/project  Antigravity mailbox  <score 0.7, match in title>\n      (+2 more hits)\n2026-09-25 10:00  grok     ~/.grok            grok-fixture-555555\n    ~/project  Grok mailbox  <score 0.7, match in title>\n      (+2 more hits)\n2026-09-25 10:00  opencode ~/.local/share/opencode ses_fixture444444\n    ~/project  OpenCode mailbox  <score 0.7, match in title>\n      (+2 more hits)\n2026-09-25 10:00  codex    ~/.codex           bbbbbbbb-2222-4222-8222-222222222222\n    ~/project  Home session  [t3=thread-second-fixture]  <score 0.5, match in first prompt>\n      (+2 more hits)\n",
     "id": "find mailbox --include-self --hits -1",
     "kind": "text"
   },
@@ -556,7 +708,7 @@
       "-100"
     ],
     "exit": 0,
-    "expected": "2026-09-25 10:00  claude   ~/.claude          aaaaaaaa-1111-4111-8111-111111111111\n    ~/project  Mailbox routing  <score 0.9, match in title>\n      (+102 more hits)\n2026-09-25 10:00  grok     ~/.grok            grok-fixture-555555\n    ~/project  Grok mailbox  <score 0.7, match in title>\n      (+101 more hits)\n2026-09-25 10:00  opencode ~/.local/share/opencode ses_fixture444444\n    ~/project  OpenCode mailbox  <score 0.7, match in title>\n      (+101 more hits)\n2026-09-25 10:00  codex    ~/.codex           bbbbbbbb-2222-4222-8222-222222222222\n    ~/project  Home session  [t3=thread-second-fixture]  <score 0.5, match in first prompt>\n      (+101 more hits)\n",
+    "expected": "2026-09-25 10:00  claude   ~/.claude          aaaaaaaa-1111-4111-8111-111111111111\n    ~/project  Mailbox routing  <score 0.9, match in title>\n      (+102 more hits)\n2026-09-25 10:00  antigravity ~/.gemini/antigravity-cli cccccccc-6666-4666-8666-666666666666\n    ~/project  Antigravity mailbox  <score 0.7, match in title>\n      (+101 more hits)\n2026-09-25 10:00  grok     ~/.grok            grok-fixture-555555\n    ~/project  Grok mailbox  <score 0.7, match in title>\n      (+101 more hits)\n2026-09-25 10:00  opencode ~/.local/share/opencode ses_fixture444444\n    ~/project  OpenCode mailbox  <score 0.7, match in title>\n      (+101 more hits)\n2026-09-25 10:00  codex    ~/.codex           bbbbbbbb-2222-4222-8222-222222222222\n    ~/project  Home session  [t3=thread-second-fixture]  <score 0.5, match in first prompt>\n      (+101 more hits)\n",
     "id": "find mailbox --include-self --hits -100",
     "kind": "text"
   },
@@ -689,6 +841,61 @@
         "title": "OpenCode mailbox",
         "tool_errors": 0,
         "updated": "2026-09-25T10:00:02.172000+00:00"
+      },
+      {
+        "branch": null,
+        "compactions": 0,
+        "corrections": 0,
+        "cwd": "<HOME>/project",
+        "first_prompt": null,
+        "harness": "grok",
+        "home": "~/.grok",
+        "id": "grok-fixture-555555",
+        "kind": "main",
+        "launch_launcher": null,
+        "launch_parent": null,
+        "launch_subject": null,
+        "launch_surface": null,
+        "model": "fixture-model",
+        "originator": null,
+        "parent": null,
+        "path": "<HOME>/.grok/sessions/fixture/grok-fixture-555555/chat_history.jsonl",
+        "prompts": 1,
+        "samples": [],
+        "score": 0,
+        "started": "2026-09-25T10:00:00+00:00",
+        "system_errors": 0,
+        "title": "Grok mailbox",
+        "tool_errors": 0,
+        "updated": "2026-09-25T10:00:03+00:00"
+      },
+      {
+        "branch": null,
+        "compactions": 0,
+        "corrections": 0,
+        "cwd": "<HOME>/project",
+        "first_prompt": "Repair mailbox routing for café FIX-42",
+        "harness": "antigravity",
+        "home": "~/.gemini/antigravity-cli",
+        "id": "cccccccc-6666-4666-8666-666666666666",
+        "kind": "main",
+        "launch_launcher": null,
+        "launch_parent": null,
+        "launch_subject": null,
+        "launch_surface": null,
+        "model": "fixture-model",
+        "originator": null,
+        "parent": null,
+        "path": "<HOME>/.gemini/antigravity-cli/brain/cccccccc-6666-4666-8666-666666666666/.system_generated/logs/transcript.jsonl",
+        "prompts": 1,
+        "samples": [],
+        "score": 0,
+        "started": "2026-09-25T10:00:00+00:00",
+        "status": "DONE",
+        "system_errors": 0,
+        "title": "Antigravity mailbox",
+        "tool_errors": 0,
+        "updated": "2026-09-25T10:00:04+00:00"
       }
     ],
     "id": "failures --min -1 --since 2026-09-01 --limit -1 --json",
@@ -835,6 +1042,67 @@
         "title": "Grok mailbox",
         "tool_errors": 0,
         "updated": "2026-09-25T10:00:03+00:00"
+      },
+      {
+        "branch": null,
+        "compactions": 0,
+        "corrections": 0,
+        "cwd": "<HOME>/project",
+        "first_prompt": "Repair mailbox routing for café FIX-42",
+        "harness": "antigravity",
+        "home": "~/.gemini/antigravity-cli",
+        "id": "cccccccc-6666-4666-8666-666666666666",
+        "kind": "main",
+        "launch_launcher": null,
+        "launch_parent": null,
+        "launch_subject": null,
+        "launch_surface": null,
+        "model": "fixture-model",
+        "originator": null,
+        "parent": null,
+        "path": "<HOME>/.gemini/antigravity-cli/brain/cccccccc-6666-4666-8666-666666666666/.system_generated/logs/transcript.jsonl",
+        "prompts": 1,
+        "samples": [],
+        "score": 0,
+        "started": "2026-09-25T10:00:00+00:00",
+        "status": "DONE",
+        "system_errors": 0,
+        "title": "Antigravity mailbox",
+        "tool_errors": 0,
+        "updated": "2026-09-25T10:00:04+00:00"
+      },
+      {
+        "archived": false,
+        "branch": "fixture",
+        "cache_read_tokens": null,
+        "cache_write_tokens": null,
+        "calls": null,
+        "compactions": 0,
+        "corrections": 0,
+        "cwd": "<HOME>/project",
+        "harness": "hermes",
+        "home": "~/.hermes",
+        "id": "hermes-fixture-777777",
+        "input_tokens": 0,
+        "kind": "main",
+        "launch_launcher": null,
+        "launch_parent": null,
+        "launch_subject": null,
+        "launch_surface": null,
+        "model": "fixture-model",
+        "output_tokens": 0,
+        "parent": null,
+        "path": "~/.hermes/state.db#session=hermes-fixture-777777",
+        "prompts": 1,
+        "reasoning_tokens": null,
+        "repo": "project",
+        "samples": [],
+        "score": 0,
+        "started": "2026-09-25T10:00:00+00:00",
+        "system_errors": 0,
+        "title": "Hermes mailbox",
+        "tool_errors": 0,
+        "updated": "2026-09-25T10:00:05+00:00"
       }
     ],
     "id": "failures --min -1 --since 2026-09-01 --json",
@@ -1080,7 +1348,7 @@
       "--results"
     ],
     "exit": 0,
-    "expected": "# opencode session ses_fixture444444\n- title: OpenCode mailbox\n- home: ~/.local/share/opencode\n- path: ~/.local/share/opencode/opencode.db#session=ses_fixture444444\n- cwd: ~/project\n- model: fixture-model\n- time: 2026-09-25 10:00 -> 2026-09-25 10:00 (local UTC)\n- turns: 1\n\n---- turn 1/1 ----\n\n## 10:00 USER\nRepair mailbox routing for café FIX-42\n",
+    "expected": "# opencode session ses_fixture444444\n- title: OpenCode mailbox\n- home: ~/.local/share/opencode\n- path: ~/.local/share/opencode/opencode.db#session=ses_fixture444444\n- cwd: ~/project\n- model: fixture-model\n- time: 2026-09-25 10:00 -> 2026-09-25 10:00 (local UTC)\n- turns: 1\n\n---- turn 1/1 ----\n\n## 10:00 USER\nRepair mailbox routing for café FIX-42\n\n10:00 ASSISTANT:\nAssistant reply from session_part.\n",
     "id": "show ses_fixture444444 --full-stdout --results",
     "kind": "text"
   },
@@ -1146,6 +1414,121 @@
     "exit": 0,
     "expected": "2026-09-25 10:00  grok     ~/.grok            grok-fixture-555555\n    ~/project  Grok mailbox\n",
     "id": "tree grok-fixture-555555",
+    "kind": "text"
+  },
+  {
+    "args": [
+      "resolve",
+      "cccccccc-6666-4666-8666-666666666666",
+      "--json"
+    ],
+    "exit": 0,
+    "expected": [
+      {
+        "branch": null,
+        "cwd": "<HOME>/project",
+        "first_prompt": "Repair mailbox routing for café FIX-42",
+        "harness": "antigravity",
+        "home": "~/.gemini/antigravity-cli",
+        "id": "cccccccc-6666-4666-8666-666666666666",
+        "kind": "main",
+        "launch_launcher": null,
+        "launch_parent": null,
+        "launch_subject": null,
+        "launch_surface": null,
+        "model": "fixture-model",
+        "originator": null,
+        "parent": null,
+        "path": "<HOME>/.gemini/antigravity-cli/brain/cccccccc-6666-4666-8666-666666666666/.system_generated/logs/transcript.jsonl",
+        "started": "2026-09-25T10:00:00+00:00",
+        "status": "DONE",
+        "title": "Antigravity mailbox",
+        "updated": "2026-09-25T10:00:04+00:00"
+      }
+    ],
+    "id": "resolve cccccccc-6666-4666-8666-666666666666 --json",
+    "kind": "json"
+  },
+  {
+    "args": [
+      "show",
+      "cccccccc-6666-4666-8666-666666666666",
+      "--full-stdout",
+      "--results"
+    ],
+    "exit": 0,
+    "expected": "# antigravity session cccccccc-6666-4666-8666-666666666666\n- title: Antigravity mailbox\n- home: ~/.gemini/antigravity-cli\n- path: ~/.gemini/antigravity-cli/brain/cccccccc-6666-4666-8666-666666666666/.system_generated/logs/transcript.jsonl\n- cwd: ~/project\n- model: fixture-model\n- time: 2026-09-25 10:00 -> 2026-09-25 10:00 (local UTC)\n- turns: 1\n\n---- turn 1/1 ----\n\n## 10:00 USER\nRepair mailbox routing for café FIX-42\n\n10:00 ASSISTANT:\nMailbox fixed.\n",
+    "id": "show cccccccc-6666-4666-8666-666666666666 --full-stdout --results",
+    "kind": "text"
+  },
+  {
+    "args": [
+      "tree",
+      "cccccccc-6666-4666-8666-666666666666"
+    ],
+    "exit": 0,
+    "expected": "2026-09-25 10:00  antigravity ~/.gemini/antigravity-cli cccccccc-6666-4666-8666-666666666666\n    ~/project  Antigravity mailbox\n",
+    "id": "tree cccccccc-6666-4666-8666-666666666666",
+    "kind": "text"
+  },
+  {
+    "args": [
+      "resolve",
+      "hermes-fixture-777777",
+      "--json"
+    ],
+    "exit": 0,
+    "expected": [
+      {
+        "archived": false,
+        "branch": "fixture",
+        "cache_read_tokens": null,
+        "cache_write_tokens": null,
+        "calls": null,
+        "cwd": "<HOME>/project",
+        "harness": "hermes",
+        "home": "~/.hermes",
+        "id": "hermes-fixture-777777",
+        "input_tokens": 0,
+        "kind": "main",
+        "launch_launcher": null,
+        "launch_parent": null,
+        "launch_subject": null,
+        "launch_surface": null,
+        "model": "fixture-model",
+        "output_tokens": 0,
+        "parent": null,
+        "path": "~/.hermes/state.db#session=hermes-fixture-777777",
+        "reasoning_tokens": null,
+        "repo": "project",
+        "started": "2026-09-25T10:00:00+00:00",
+        "title": "Hermes mailbox",
+        "updated": "2026-09-25T10:00:05+00:00"
+      }
+    ],
+    "id": "resolve hermes-fixture-777777 --json",
+    "kind": "json"
+  },
+  {
+    "args": [
+      "show",
+      "hermes-fixture-777777",
+      "--full-stdout",
+      "--results"
+    ],
+    "exit": 0,
+    "expected": "# hermes session hermes-fixture-777777\n- title: Hermes mailbox\n- home: ~/.hermes\n- path: ~/.hermes/state.db#session=hermes-fixture-777777\n- cwd: ~/project\n- branch: fixture\n- model: fixture-model\n- time: 2026-09-25 10:00 -> 2026-09-25 10:00 (local UTC)\n- turns: 1\n\n---- turn 1/1 ----\n\n## 10:00 USER\nRepair mailbox routing for café FIX-42\n\n10:00 ASSISTANT:\nMailbox fixed.\n",
+    "id": "show hermes-fixture-777777 --full-stdout --results",
+    "kind": "text"
+  },
+  {
+    "args": [
+      "tree",
+      "hermes-fixture-777777"
+    ],
+    "exit": 0,
+    "expected": "2026-09-25 10:00  hermes   ~/.hermes          hermes-fixture-777777\n    ~/project  Hermes mailbox\n",
+    "id": "tree hermes-fixture-777777",
     "kind": "text"
   },
   {

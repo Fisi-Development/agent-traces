@@ -5,14 +5,14 @@
 or run a Python engine. Python remains development tooling for fixtures and
 checks; `--schema` additionally needs the optional `jsonschema` package.
 
-`tests/fixtures/corpus.py` builds synthetic stores for all five adapters. The
+`tests/fixtures/corpus.py` builds synthetic stores for all seven adapters. The
 subprocess environment isolates provider homes, cache, output, self IDs, process
 inventory, clock and timezone. Both host variables are fixed to `fixture-host`.
 Every subprocess starts in the scratch home's `project` directory, including
 empty-store checks. Synthetic transcript mtimes are fixed as well.
 No command needs access to a real session store.
 
-The 57 scenarios comprise 36 ordinary CLI cases, 10 handoff identity cases,
+The 63 scenarios comprise 42 ordinary CLI cases, 10 handoff identity cases,
 four Claude child cases and seven Markdown/cap cases. Ordinary cases compare
 exit codes and JSON output, text output or the written handoff artifact. The
 seven Markdown/cap cases also compare stored artifacts and exit codes. Identity
@@ -45,7 +45,7 @@ line-ending and path-separator rules above. stderr remains
 diagnostic and is not compared. Missing or extra golden entries fail the run.
 
 All ordinary commands also run with an empty PATH to detect runtime program
-dependencies. Listing must yield four merged sessions. `--schema` validates
+dependencies. Listing must yield six merged sessions. `--schema` validates
 populated and empty-store v1 envelopes, status/exit agreement, live observations,
 self identity and missing-host rejection. Store-content hashes before and after
 execution protect against mutation. WAL coordination files are excluded because

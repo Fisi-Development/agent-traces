@@ -177,8 +177,8 @@ def main():
             checked += 1
             case_env = dict(env, CLAUDE_CODE_SESSION_ID=identity) if args[0] == "me" else env
             actual = invoke([str(binary), *args], case_env)
-            if args[0] == "ls" and len(actual.stdout.splitlines()) != 4:
-                raise AssertionError("fixture listing must have four sessions after T3/provider merge")
+            if args[0] == "ls" and len(actual.stdout.splitlines()) != 6:
+                raise AssertionError("fixture listing must have six sessions after T3/provider merge")
             output = (home / "handoff.md").read_text(encoding="utf-8") if kind == "artifact" else actual.stdout
             failed += not golden.check(label, args, kind, actual.returncode, output, home)
         golden.finish()
@@ -218,8 +218,8 @@ def main():
                         raise AssertionError("me did not resolve the supplied environment identity")
                     if [s["identity"]["id"] for s in data["sessions"]] != [identity]:
                         raise AssertionError("me returned the wrong session")
-                elif args[0] == "ls" and data["total"] != 4:
-                    raise AssertionError("v1 fixture listing must have four merged sessions")
+                elif args[0] == "ls" and data["total"] != 6:
+                    raise AssertionError("v1 fixture listing must have six merged sessions")
             with tempfile.TemporaryDirectory(prefix="agent-traces-empty-") as empty:
                 empty_home = Path(empty).resolve()
                 (empty_home / "processes.json").write_text("[]", encoding="utf-8")

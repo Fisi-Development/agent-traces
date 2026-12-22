@@ -496,15 +496,37 @@ fn codex_split_parse_every_boundary_and_rewrite() {
     }
 }
 
+const OPENCODE_SCHEMA: &str = include_str!("fixtures/opencode_schema.sql");
+
 #[test]
 fn opencode_part_mutation_replaces_index_and_links() {
     let fixture = Fixture::new();
     let oc=fixture.source("data/opencode/opencode.db",
-        "PRAGMA journal_mode=WAL;
-         CREATE TABLE session_v2(id,parent_id,directory,title,model,agent,time_created,time_updated,time_archived);
-         CREATE TABLE session_message(id,session_id,seq,type,data,time_created);
-         CREATE TABLE session_part(message_id,session_id,ordinal,data,time_created,time_updated);
-         INSERT INTO session_v2 VALUES('oc-id',NULL,'/work/sample','test','{}',NULL,1796589330000,1796589330000,NULL);");
+        &format!("PRAGMA journal_mode=WAL;{OPENCODE_SCHEMA}
+         INSERT INTO session_v2 VALUES('oc-id',NULL,'/work/sample','test','{{}}',NULL,1796589330000,1796589330000,NULL);"));
+    for (table, expected) in [
+        (
+            "session_v2",
+            "id,parent_id,directory,title,model,agent,time_created,time_updated,time_archived",
+        ),
+        (
+            "session_message",
+            "id,session_id,seq,type,data,time_created",
+        ),
+        (
+            "session_part",
+            "message_id,session_id,ordinal,data,time_created,time_updated",
+        ),
+    ] {
+        let columns: String = oc.query_row(
+            "SELECT group_concat(name) FROM (SELECT name FROM pragma_table_info(?1) ORDER BY cid)",
+            [table], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(
+            columns, expected,
+            "build the OpenCode store from tests/fixtures/opencode_schema.sql: {table}"
+        );
+    }
     let prompt =
         json!({"text":"Initial", "skills":[{"name":"sample","path":"/skills/sample/SKILL.md"}]});
     let part = json!({"type":"tool","name":"edit","id":"edit1","state":{"status":"pending","input":{"filePath":"oldpathmarker.txt"}}});
