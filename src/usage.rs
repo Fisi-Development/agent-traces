@@ -12,16 +12,31 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
-/// Harnesses with no usage of their own: a T3 row is a thread, not a
-/// transcript, and Grok's transcript records no token counts. Every other
-/// registered adapter is read, so a new adapter is read without editing a list.
-pub const NO_USAGE: &[&str] = &["t3", "grok"];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UsageSource {
+    Hermes,
+    OpenCode,
+    Antigravity,
+    Jsonl,
+    None,
+}
+
+fn source(harness: &str) -> Option<UsageSource> {
+    match harness {
+        "hermes" => Some(UsageSource::Hermes),
+        "opencode" => Some(UsageSource::OpenCode),
+        "antigravity" => Some(UsageSource::Antigravity),
+        "claude" | "codex" => Some(UsageSource::Jsonl),
+        "t3" | "grok" => Some(UsageSource::None),
+        _ => None,
+    }
+}
 
 /// Harnesses `usage --harness` reads, in registry order.
 pub fn harnesses() -> Vec<&'static str> {
     core::harnesses()
         .into_iter()
-        .filter(|h| !NO_USAGE.contains(h))
+        .filter(|h| !matches!(source(h), None | Some(UsageSource::None)))
         .collect()
 }
 
@@ -205,166 +220,171 @@ fn extract_marked(
         "output_tokens":null,"reasoning_tokens":null,"total_tokens":null});
     out["launch"] = json!({"surface":finalized["launch_surface"],"subject":finalized["launch_subject"],"launcher":finalized["launch_launcher"],"parent":finalized["launch_parent"]});
     let harness = s(row, "harness");
-    if harness == "hermes" {
-        for key in [
-            "input_tokens",
-            "output_tokens",
-            "cache_read_tokens",
-            "cache_write_tokens",
-            "reasoning_tokens",
-            "calls",
-        ] {
-            out[key] = row[key].clone();
-        }
-        if let (Some(input), Some(output)) =
-            (out["input_tokens"].as_u64(), out["output_tokens"].as_u64())
-        {
-            out["total_tokens"] = json!(input.saturating_add(output));
-        }
-        out["note"] = json!("Hermes records session totals without per-call token attribution");
-        return (out, call_rows);
-    }
-    if harness == "opencode" {
-        let path = OpenCode::path(ctx);
-        let messages = sqlite::open(ctx, "opencode", &path).and_then(|con| {
-            sqlite::query(
-                &con,
-                "select json_valid(data) as valid, case when json_valid(data) then json_extract(data,'$.tokens') end as tokens, case when json_valid(data) then json_extract(data,'$.time.created') end as created, case when json_valid(data) then json_extract(data,'$.model.id') end as model, time_created from session_message where session_id = ?1 and type in ('assistant','compaction') order by seq",
-                &[row["id"].clone()],
-            ).inspect_err(|error| sqlite::report(ctx, "opencode", &path, error))
-        });
-        let messages = match messages {
-            Ok(messages) => messages,
-            Err(_) => {
-                out["note"] = json!("store unreadable");
-                return (out, call_rows);
+    match source(harness) {
+        Some(UsageSource::Hermes) => {
+            for key in [
+                "input_tokens",
+                "output_tokens",
+                "cache_read_tokens",
+                "cache_write_tokens",
+                "reasoning_tokens",
+                "calls",
+            ] {
+                out[key] = row[key].clone();
             }
-        };
-        let n = |value: &Value, key: &str| value[key].as_u64().unwrap_or(0);
-        let keys = [
-            "input_tokens",
-            "cache_read_tokens",
-            "cache_write_tokens",
-            "output_tokens",
-            "reasoning_tokens",
-            "total_tokens",
-        ];
-        for key in keys {
-            out[key] = json!(0);
-        }
-        for message in messages {
-            // Only the token, time and model fields are read; message text never leaves SQLite.
-            if !truth(&message["valid"]) {
-                ctx.diagnostic(
-                    "malformed_record",
-                    Some("opencode"),
-                    Some(&path),
-                    format!("session_message for {} is not valid JSON", s(row, "id")),
-                );
-                continue;
+            if let (Some(input), Some(output)) =
+                (out["input_tokens"].as_u64(), out["output_tokens"].as_u64())
+            {
+                out["total_tokens"] = json!(input.saturating_add(output));
             }
-            let Ok(tokens) = serde_json::from_str::<Value>(s(&message, "tokens")) else {
-                continue;
-            };
-            if !tokens.is_object() {
-                continue;
-            }
-            let tokens = &tokens;
-            let input = n(tokens, "input");
-            let read = n(&tokens["cache"], "read");
-            let write = n(&tokens["cache"], "write");
-            let reasoning = n(tokens, "reasoning");
-            let output = n(tokens, "output") + reasoning;
-            let ts = parse_ts(&message["created"])
-                .or_else(|| parse_ts(&message["time_created"]))
-                .map(|ts| ts.to_rfc3339_opts(SecondsFormat::AutoSi, true));
-            let model = message["model"]
-                .as_str()
-                .map_or_else(|| row["model"].clone(), |id| json!(id));
-            let call = json!({"id":row["id"],"harness":harness,"ts":ts,"model":model,"input_tokens":input,"cache_read_tokens":read,"cache_write_tokens":write,"output_tokens":output,"reasoning_tokens":reasoning,"total_tokens":input+read+write+output,"tools":[],"dedupe_key":null,"speed":"standard","reported_cost_usd":null});
-            for key in keys {
-                out[key] = json!(n(&out, key) + n(&call, key));
-            }
-            call_rows.push(call);
-        }
-        out["calls"] = json!(call_rows.len());
-        return (out, call_rows);
-    }
-    if harness == "antigravity" {
-        if !jsonl::exists(&ctx.expand(s(row, "path"))) {
-            out["note"] = json!("transcript not found");
+            out["note"] = json!("Hermes records session totals without per-call token attribution");
             return (out, call_rows);
         }
-        let n = |value: &Value, key: &str| value[key].as_u64().unwrap_or(0);
-        let keys = [
-            "input_tokens",
-            "cache_read_tokens",
-            "cache_write_tokens",
-            "output_tokens",
-            "reasoning_tokens",
-            "total_tokens",
-        ];
-        for key in keys {
-            out[key] = json!(0);
-        }
-        for (_, record) in jsonl::records(ctx, &ctx.expand(s(row, "path")), 0, None) {
-            if s(&record, "type") != "PLANNER_RESPONSE" {
-                continue;
-            }
-            let input = n(&record, "input_tokens");
-            let cached = n(&record, "cache_read_tokens");
-            let output = n(&record, "output_tokens");
-            let reasoning = n(&record, "thinking_tokens");
-            let total = record["total_tokens"]
-                .as_u64()
-                .unwrap_or(input + cached + output + reasoning);
-            if total == 0 && record["input_tokens"].is_null() && record["output_tokens"].is_null() {
-                continue;
-            }
-            let ts = parse_ts(&record["created_at"])
-                .map(|ts| ts.to_rfc3339_opts(SecondsFormat::AutoSi, true));
-            let model = record["model"]
-                .as_str()
-                .filter(|m| !m.is_empty())
-                .map_or_else(|| row["model"].clone(), |id| json!(id));
-            let tools = record["tool_calls"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|tc| tc["name"].as_str())
-                .map(|name| json!(name))
-                .collect::<Vec<_>>();
-            let call = json!({
-                "id": row["id"],
-                "harness": harness,
-                "ts": ts,
-                "model": model,
-                "input_tokens": input,
-                "cache_read_tokens": cached,
-                "cache_write_tokens": 0,
-                "output_tokens": output,
-                "reasoning_tokens": reasoning,
-                "total_tokens": total,
-                "tools": tools,
-                "dedupe_key": null,
-                "speed": "standard",
-                "reported_cost_usd": null,
+        Some(UsageSource::OpenCode) => {
+            let path = OpenCode::path(ctx);
+            let messages = sqlite::open(ctx, "opencode", &path).and_then(|con| {
+                sqlite::query(
+                    &con,
+                    "select json_valid(data) as valid, case when json_valid(data) then json_extract(data,'$.tokens') end as tokens, case when json_valid(data) then json_extract(data,'$.time.created') end as created, case when json_valid(data) then json_extract(data,'$.model.id') end as model, time_created from session_message where session_id = ?1 and type in ('assistant','compaction') order by seq",
+                    &[row["id"].clone()],
+                ).inspect_err(|error| sqlite::report(ctx, "opencode", &path, error))
             });
+            let messages = match messages {
+                Ok(messages) => messages,
+                Err(_) => {
+                    out["note"] = json!("store unreadable");
+                    return (out, call_rows);
+                }
+            };
+            let n = |value: &Value, key: &str| value[key].as_u64().unwrap_or(0);
+            let keys = [
+                "input_tokens",
+                "cache_read_tokens",
+                "cache_write_tokens",
+                "output_tokens",
+                "reasoning_tokens",
+                "total_tokens",
+            ];
             for key in keys {
-                out[key] = json!(n(&out, key) + n(&call, key));
+                out[key] = json!(0);
             }
-            call_rows.push(call);
+            for message in messages {
+                if !truth(&message["valid"]) {
+                    ctx.diagnostic(
+                        "malformed_record",
+                        Some("opencode"),
+                        Some(&path),
+                        format!("session_message for {} is not valid JSON", s(row, "id")),
+                    );
+                    continue;
+                }
+                let Ok(tokens) = serde_json::from_str::<Value>(s(&message, "tokens")) else {
+                    continue;
+                };
+                if !tokens.is_object() {
+                    continue;
+                }
+                let tokens = &tokens;
+                let input = n(tokens, "input");
+                let read = n(&tokens["cache"], "read");
+                let write = n(&tokens["cache"], "write");
+                let reasoning = n(tokens, "reasoning");
+                let output = n(tokens, "output") + reasoning;
+                let ts = parse_ts(&message["created"])
+                    .or_else(|| parse_ts(&message["time_created"]))
+                    .map(|ts| ts.to_rfc3339_opts(SecondsFormat::AutoSi, true));
+                let model = message["model"]
+                    .as_str()
+                    .map_or_else(|| row["model"].clone(), |id| json!(id));
+                let call = json!({"id":row["id"],"harness":harness,"ts":ts,"model":model,"input_tokens":input,"cache_read_tokens":read,"cache_write_tokens":write,"output_tokens":output,"reasoning_tokens":reasoning,"total_tokens":input+read+write+output,"tools":[],"dedupe_key":null,"speed":"standard","reported_cost_usd":null});
+                for key in keys {
+                    out[key] = json!(n(&out, key) + n(&call, key));
+                }
+                call_rows.push(call);
+            }
+            out["calls"] = json!(call_rows.len());
+            return (out, call_rows);
         }
-        out["calls"] = json!(call_rows.len());
-        return (out, call_rows);
-    }
-    if !["claude", "codex"].contains(&harness) {
-        out["note"] = json!(if harness == "t3" {
-            "provider transcript not found".to_owned()
-        } else {
-            format!("usage is read for {} sessions only", and_list(&harnesses()))
-        });
-        return (out, call_rows);
+        Some(UsageSource::Antigravity) => {
+            if !jsonl::exists(&ctx.expand(s(row, "path"))) {
+                out["note"] = json!("transcript not found");
+                return (out, call_rows);
+            }
+            let n = |value: &Value, key: &str| value[key].as_u64().unwrap_or(0);
+            let keys = [
+                "input_tokens",
+                "cache_read_tokens",
+                "cache_write_tokens",
+                "output_tokens",
+                "reasoning_tokens",
+                "total_tokens",
+            ];
+            for key in keys {
+                out[key] = json!(0);
+            }
+            for (_, record) in jsonl::records(ctx, &ctx.expand(s(row, "path")), 0, None) {
+                if s(&record, "type") != "PLANNER_RESPONSE" {
+                    continue;
+                }
+                let input = n(&record, "input_tokens");
+                let cached = n(&record, "cache_read_tokens");
+                let output = n(&record, "output_tokens");
+                let reasoning = n(&record, "thinking_tokens");
+                let total = record["total_tokens"]
+                    .as_u64()
+                    .unwrap_or(input + cached + output + reasoning);
+                if total == 0
+                    && record["input_tokens"].is_null()
+                    && record["output_tokens"].is_null()
+                {
+                    continue;
+                }
+                let ts = parse_ts(&record["created_at"])
+                    .map(|ts| ts.to_rfc3339_opts(SecondsFormat::AutoSi, true));
+                let model = record["model"]
+                    .as_str()
+                    .filter(|m| !m.is_empty())
+                    .map_or_else(|| row["model"].clone(), |id| json!(id));
+                let tools = record["tool_calls"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|tc| tc["name"].as_str())
+                    .map(|name| json!(name))
+                    .collect::<Vec<_>>();
+                let call = json!({
+                    "id": row["id"],
+                    "harness": harness,
+                    "ts": ts,
+                    "model": model,
+                    "input_tokens": input,
+                    "cache_read_tokens": cached,
+                    "cache_write_tokens": 0,
+                    "output_tokens": output,
+                    "reasoning_tokens": reasoning,
+                    "total_tokens": total,
+                    "tools": tools,
+                    "dedupe_key": null,
+                    "speed": "standard",
+                    "reported_cost_usd": null,
+                });
+                for key in keys {
+                    out[key] = json!(n(&out, key) + n(&call, key));
+                }
+                call_rows.push(call);
+            }
+            out["calls"] = json!(call_rows.len());
+            return (out, call_rows);
+        }
+        None | Some(UsageSource::None) => {
+            out["note"] = json!(if harness == "t3" {
+                "provider transcript not found".to_owned()
+            } else {
+                format!("usage is read for {} sessions only", and_list(&harnesses()))
+            });
+            return (out, call_rows);
+        }
+        Some(UsageSource::Jsonl) => {}
     }
     // A missing transcript is not a session with no usage: keep the fields null.
     if !jsonl::exists(&ctx.expand(s(row, "path"))) {
@@ -954,4 +974,22 @@ pub fn text(rows: &[Value]) -> String {
         out.push('\n');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_source_covers_every_registered_harness() {
+        for name in crate::core::harnesses() {
+            assert!(
+                source(name).is_some(),
+                "add the harness to usage::source (UsageSource::None if it records no usage): {name}"
+            );
+        }
+        let read = harnesses();
+        assert!(!read.contains(&"t3") && !read.contains(&"grok"));
+        assert_eq!(read.len(), crate::core::harnesses().len() - 2);
+    }
 }
