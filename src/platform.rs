@@ -1,7 +1,7 @@
 use crate::{
     context::Context,
     core,
-    util::{and_list, fmt_ts, label, one_line, parse_ts, redact, s},
+    util::{and_list, fmt_ts, label, micros_z, one_line, parse_ts, redact, s},
 };
 use anyhow::{Context as _, Result};
 use chrono::{DateTime, TimeZone, Utc};
@@ -267,7 +267,7 @@ pub fn live(ctx: &Context) -> Result<LiveResult> {
                 .map(|r| crate::contract::session(ctx, r))
                 .unwrap_or(Value::Null);
             let identity=row.map(|r|crate::contract::identity(ctx,r)).unwrap_or_else(||json!({"host_id":ctx.host_id.as_deref().unwrap_or("local"),"store_id":home.to_string_lossy(),"harness":"claude","id":sid}));
-            observations.push(json!({"identity":identity,"session":session,"evidence":"claude_pid","pid":pid,"process_started":start.map(|t|t.to_rfc3339_opts(chrono::SecondsFormat::Micros,true)),"observed_status":status,"confidence":confidence,"is_self":is_self,"last_activity":last.map(|t|t.to_rfc3339_opts(chrono::SecondsFormat::Micros,true)),"last_prompt":if last_prompt.is_empty(){Value::Null}else{Value::String(redact(&one_line(&last_prompt,160)))}}));
+            observations.push(json!({"identity":identity,"session":session,"evidence":"claude_pid","pid":pid,"process_started":start.map(micros_z),"observed_status":status,"confidence":confidence,"is_self":is_self,"last_activity":last.map(micros_z),"last_prompt":if last_prompt.is_empty(){Value::Null}else{Value::String(redact(&one_line(&last_prompt,160)))}}));
             if status == "running" {
                 let idle = last
                     .filter(|t| ctx.now.signed_duration_since(*t) > chrono::Duration::hours(12))

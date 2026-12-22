@@ -524,6 +524,18 @@ impl StoreAdapter for Antigravity {
     fn display_name(&self) -> &'static str {
         "Antigravity"
     }
+    fn indexed(&self) -> bool {
+        true
+    }
+    fn jsonl_located(&self) -> bool {
+        true
+    }
+    fn stat_first(&self) -> bool {
+        true
+    }
+    fn snapshot_checked(&self) -> bool {
+        true
+    }
 
     fn homes(&self, ctx: &Context) -> Vec<PathBuf> {
         discover_homes(ctx)

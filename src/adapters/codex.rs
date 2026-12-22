@@ -317,6 +317,12 @@ impl StoreAdapter for Codex {
     fn display_name(&self) -> &'static str {
         "Codex"
     }
+    fn indexed(&self) -> bool {
+        true
+    }
+    fn jsonl_located(&self) -> bool {
+        true
+    }
     fn homes(&self, ctx: &Context) -> Vec<PathBuf> {
         let mut candidates = Vec::new();
         if let Some(h) = std::env::var_os("CODEX_HOME").filter(|s| !s.is_empty()) {

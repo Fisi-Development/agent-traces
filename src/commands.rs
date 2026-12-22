@@ -1046,7 +1046,7 @@ fn extract(e: &Event, n: usize, line: bool) -> Value {
     } else {
         e.text.trim().to_owned()
     };
-    json!({"ts":e.ts.map(|t|t.to_rfc3339_opts(chrono::SecondsFormat::Micros,true)),"text":redact(&text),"truncated":before.chars().count()>n})
+    json!({"ts":e.ts.map(micros_z),"text":redact(&text),"truncated":before.chars().count()>n})
 }
 pub fn handoff_data(ctx: &Context, row: &Session, events: &[Event], kids: &[Session]) -> Value {
     let h = extract_handoff(ctx, row, events);

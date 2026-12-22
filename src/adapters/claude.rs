@@ -743,6 +743,18 @@ impl StoreAdapter for Claude {
     fn liveness(&self) -> bool {
         true
     }
+    fn indexed(&self) -> bool {
+        true
+    }
+    fn jsonl_located(&self) -> bool {
+        true
+    }
+    fn stat_first(&self) -> bool {
+        true
+    }
+    fn snapshot_checked(&self) -> bool {
+        true
+    }
     fn homes(&self, ctx: &Context) -> Vec<PathBuf> {
         let mut c = vec![];
         if let Some(p) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|s| !s.is_empty()) {

@@ -73,6 +73,9 @@ pub fn parse_ts(v: &Value) -> Option<DateTime<Utc>> {
                 .map(|d| d.and_utc())
         })
 }
+pub fn micros_z(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+}
 pub fn iso(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(
         if dt.timestamp_subsec_micros() == 0 {

@@ -30,14 +30,12 @@ pub const FILE_NAME: &str = "find-index-v4.sqlite";
 /// Bytes before the stored offset whose hash must still match for an append.
 const TAIL_BYTES: u64 = 4096;
 const DEFAULT_BUDGET_MS: u64 = 8000;
-/// Harnesses whose transcripts the index stores. OpenCode and T3 keep SQL
-/// stores with their own search paths. `record_events` and `mode_for` below
-/// must cover every name here.
-const HARNESSES: [&str; 4] = ["claude", "codex", "grok", "antigravity"];
 
 /// Whether the index append-parses this harness's transcripts.
 pub fn indexes(harness: &str) -> bool {
-    HARNESSES.contains(&harness)
+    crate::core::adapters()
+        .iter()
+        .any(|adapter| adapter.name() == harness && adapter.indexed())
 }
 /// Roles the index stores: the roles of the `prompts` and `assistant` scopes.
 const INDEXED_ROLES: [&str; 3] = ["prompt", "command", "assistant"];

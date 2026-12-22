@@ -37,6 +37,12 @@ const STAT_SKIP_UNVERIFIED: i64 = 0;
 const STAT_SKIP_ELIGIBLE: i64 = 1;
 const SYNC_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+fn adapter_has(harness: &str, capability: impl Fn(&dyn StoreAdapter) -> bool) -> bool {
+    core::adapters()
+        .iter()
+        .any(|adapter| adapter.name() == harness && capability(adapter.as_ref()))
+}
+
 pub fn path(ctx: &Context, override_path: Option<&Path>) -> PathBuf {
     override_path.map_or_else(
         || ctx.cache_dir.join("traces.sqlite"),
@@ -2685,7 +2691,7 @@ fn check_fast_skip(
     }
     let stat = cached.stat.as_ref();
     let source = ctx.expand(s(row, "path"));
-    let located = matches!(harness, "claude" | "codex" | "grok" | "antigravity")
+    let located = adapter_has(harness, |adapter| adapter.jsonl_located())
         .then(|| jsonl::locate_with_metadata(&source));
     let mut stamp = FileStamp {
         size: 0,
@@ -2806,7 +2812,7 @@ fn check_fast_skip(
     {
         return Ok(FastDecision::NeedsWrite { force_full: false });
     }
-    let stat_first = matches!(harness, "claude" | "antigravity");
+    let stat_first = adapter_has(harness, |adapter| adapter.stat_first());
     if stat_first && row_stamp != Some(stamp) {
         return Ok(FastDecision::NeedsWrite { force_full: false });
     }
@@ -2994,7 +3000,7 @@ fn prepare_locked(
     let stat = source_stat_con(tx, &key)?;
     let previous = session_host_con(tx, &session_id, host)?;
     let source = ctx.expand(s(row, "path"));
-    let located = matches!(harness, "claude" | "codex" | "grok" | "antigravity")
+    let located = adapter_has(harness, |adapter| adapter.jsonl_located())
         .then(|| jsonl::locate_with_metadata(&source));
     let mut stamp = FileStamp {
         size: 0,
@@ -3497,7 +3503,7 @@ fn write_session(
             } else {
                 (None, None, None, None, None, None)
             };
-        let snapshot_matched = matches!(harness, "claude" | "antigravity")
+        let snapshot_matched = adapter_has(harness, |adapter| adapter.snapshot_checked())
             && mode == "jsonl"
             && row_stamp == Some(stamp)
             && end_stamp == Some(stamp)
@@ -3764,7 +3770,7 @@ fn flush_batch<'c>(
     if batch.is_empty() {
         return Ok(());
     }
-    let check_snapshot = matches!(target.adapter.name(), "claude" | "antigravity");
+    let check_snapshot = adapter_has(target.adapter.name(), |adapter| adapter.snapshot_checked());
     let mut tx = con.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut tx_events = 0i64;
     for item in batch.drain(..) {

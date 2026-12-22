@@ -1112,7 +1112,7 @@ fn execute_with_writers(
                 result.rows.truncate(limit_len(result.total, *limit));
             }
             if common.format.v1() {
-                let matches=result.rows.iter().map(|m|json!({"session":contract::session(ctx,&m.row),"score":search::rounded_score(m.score),"match_kind":match m.match_kind.as_str(){"title"=>"title","first prompt"|"first_prompt"=>"first_prompt",_=>"body"},"hits":m.hits.iter().take(5).map(|e|json!({"ts":e.ts.map(|d|d.to_rfc3339_opts(chrono::SecondsFormat::Micros,true)),"role":e.role,"snippet":redact(&search::snippet(&event_text(e),terms,220))})).collect::<Vec<_>>()})).collect::<Vec<_>>();
+                let matches=result.rows.iter().map(|m|json!({"session":contract::session(ctx,&m.row),"score":search::rounded_score(m.score),"match_kind":match m.match_kind.as_str(){"title"=>"title","first prompt"|"first_prompt"=>"first_prompt",_=>"body"},"hits":m.hits.iter().take(5).map(|e|json!({"ts":e.ts.map(micros_z),"role":e.role,"snippet":redact(&search::snippet(&event_text(e),terms,220))})).collect::<Vec<_>>()})).collect::<Vec<_>>();
                 return Ok(v1_output(
                     ctx,
                     "find",

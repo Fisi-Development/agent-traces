@@ -2,7 +2,7 @@ use crate::{
     adapters::t3::T3,
     context::Context,
     core::{self, Filters},
-    util::{clip_ellipsis, parse_ts, redact, s, truth},
+    util::{clip_ellipsis, micros_z, parse_ts, redact, s, truth},
 };
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -214,7 +214,7 @@ pub fn collect(
             let chars = text.chars().count();
             let clipped = redact_and_clip(&text, max_chars);
             let mut prompt = json!({"address":core::address(&row), "harness":harness, "host":core::local_host(),
-                "time":time.to_rfc3339_opts(chrono::SecondsFormat::Micros, true), "cwd":row["cwd"],
+                "time":micros_z(time), "cwd":row["cwd"],
                 "t3_thread":thread_id, "turn":index, "origin":if machine { "machine" } else if thread_id.is_some() { "t3" } else { "heuristic" },
                 "text":clipped,"chars":chars});
             if with_previous {

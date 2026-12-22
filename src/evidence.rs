@@ -5,7 +5,7 @@ use crate::{
     core::{self, Filters},
     model::{Event, Session},
     search,
-    util::{parse_ts, s},
+    util::{micros_z, parse_ts, s},
 };
 use anyhow::{Context as _, Result, bail};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
@@ -17,10 +17,6 @@ use std::{
     process::Command,
     sync::LazyLock,
 };
-
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(SecondsFormat::Micros, true)
-}
 
 fn valid_sha(t: &str) -> bool {
     (7..=40).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_hexdigit())
@@ -138,7 +134,7 @@ impl Repository {
             this.commit["oid"] = json!(commits[0]);
             let dates = git(path, &["show", "-s", "--format=%cI%n%aI", &commits[0]])?;
             let mut dates = dates.lines();
-            this.commit["committed_at"] = parse_ts(&json!(dates.next())).map(stamp).into();
+            this.commit["committed_at"] = parse_ts(&json!(dates.next())).map(micros_z).into();
             this.authored_at = parse_ts(&json!(dates.next()));
         }
         Ok(this)
@@ -610,7 +606,7 @@ impl ClaimBuilder<'_> {
             "abbrev_unique":sha.as_deref().and_then(|s| self.repo.abbrev_unique(s)),
             "operation":record.and_then(|r| r.get("kind")).filter(|v| v.as_str().is_some_and(|s| ["committed","amended"].contains(&s))),
             "branch":record.and_then(|r| r.get("branch")).and_then(Value::as_str),
-            "ts":event.ts.map(stamp),
+            "ts":event.ts.map(micros_z),
             "source":{"path":self.path,"selector":event.tool_use_id.as_ref().or(event.id.as_ref()).map(|id| format!("tool_use_id={id}"))}})
     }
 
@@ -851,11 +847,11 @@ pub fn run(
         let address = core::address(&row);
         let candidate = groups.entry(address.clone()).or_insert_with(|| json!({
             "session":{"address":address,"provider_address":format!("{}:{}@{host}",s(&row,"harness"),s(&row,"id")),
-                "harness":row["harness"],"id":row["id"],"host":host,"cwd":row.get("cwd"),"updated":row.get("updated").and_then(parse_ts).map(stamp)},
+                "harness":row["harness"],"id":row["id"],"host":host,"cwd":row.get("cwd"),"updated":row.get("updated").and_then(parse_ts).map(micros_z)},
             "best_claim":null,"repo_match":repo_match,"claims":[]
         }));
         if parse_ts(&row["updated"]) > parse_ts(&candidate["session"]["updated"]) {
-            candidate["session"]["updated"] = parse_ts(&row["updated"]).map(stamp).into();
+            candidate["session"]["updated"] = parse_ts(&row["updated"]).map(micros_z).into();
         }
         candidate["claims"].as_array_mut().unwrap().extend(claims);
     }
@@ -882,7 +878,7 @@ pub fn run(
     let coverage: Vec<_> = envelope["coverage"].as_array().unwrap().iter().map(|c| json!({"harness":c["harness"],"store":c["store_id"],"status":c["status"],"reason":c["reason"]})).collect();
     let diagnostics = diagnostic_summary(&envelope);
     let ran = candidates.iter().any(|c| c["best_claim"] == "ran_commit");
-    let doc = json!({"schema":"agent-traces.commit-evidence","version":"1.0","host":host,"observed_at":stamp(ctx.now),
+    let doc = json!({"schema":"agent-traces.commit-evidence","version":"1.0","host":host,"observed_at":micros_z(ctx.now),
         "query":{"rev":rev,"repo":repo.path},"commit":repo.commit,"authorship":"not_inferred","complete":complete,"coverage":coverage,"diagnostics":diagnostics,"candidates":candidates});
     let stdout = if json_output {
         doc.to_string() + "\n"

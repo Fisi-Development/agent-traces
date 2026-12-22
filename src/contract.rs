@@ -1,18 +1,17 @@
 //! Explicit, closed v1 projection. This module never discovers or opens stores.
 use std::path::{Component, PathBuf};
 
-use chrono::SecondsFormat;
 use serde_json::{Value, json};
 
 use crate::{
     context::Context,
     model::Session,
-    util::{parse_ts, redact, s},
+    util::{micros_z, parse_ts, redact, s},
 };
 
 pub fn timestamp(value: &Value) -> Value {
     parse_ts(value)
-        .map(|dt| json!(dt.to_rfc3339_opts(SecondsFormat::Micros, true)))
+        .map(|dt| json!(micros_z(dt)))
         .unwrap_or(Value::Null)
 }
 
@@ -316,7 +315,7 @@ pub fn envelope(ctx: &Context, command: &str, status: &str, result: Value) -> Va
         diagnostics.push(json!({"code":"not_found","severity":"info","harness":null,"store_id":null,"message":"No matching session","retryable":false}));
     }
     json!({"schema_version":"1.0","command":command,"host_id":ctx.host_id,
-        "observed_at":ctx.now.to_rfc3339_opts(SecondsFormat::Micros,true),"status":status,
+        "observed_at":micros_z(ctx.now),"status":status,
         "complete":!["partial","error"].contains(&status),"redaction":"agent-traces-redact-v1",
         "diagnostics":diagnostics,"coverage":coverage,"result":if status == "error" {Value::Null} else {result}})
 }

@@ -17,6 +17,18 @@ pub trait StoreAdapter {
     fn liveness(&self) -> bool {
         false
     }
+    fn indexed(&self) -> bool {
+        false
+    }
+    fn jsonl_located(&self) -> bool {
+        false
+    }
+    fn stat_first(&self) -> bool {
+        false
+    }
+    fn snapshot_checked(&self) -> bool {
+        false
+    }
     fn homes(&self, ctx: &Context) -> Vec<std::path::PathBuf>;
     fn sessions(
         &self,
@@ -63,3 +75,32 @@ pub mod opencode;
 pub mod t3;
 
 pub mod t3_query;
+
+#[cfg(test)]
+mod tests {
+    use crate::core;
+
+    fn capabilities(name: &str) -> (bool, bool, bool, bool) {
+        let adapter = core::adapters()
+            .into_iter()
+            .find(|adapter| adapter.name() == name)
+            .expect("adapter registered");
+        (
+            adapter.indexed(),
+            adapter.jsonl_located(),
+            adapter.stat_first(),
+            adapter.snapshot_checked(),
+        )
+    }
+
+    #[test]
+    fn adapter_capabilities_match_transcript_support() {
+        assert_eq!(capabilities("claude"), (true, true, true, true));
+        assert_eq!(capabilities("codex"), (true, true, false, false));
+        assert_eq!(capabilities("grok"), (true, true, false, false));
+        assert_eq!(capabilities("antigravity"), (true, true, true, true));
+        assert_eq!(capabilities("opencode"), (false, false, false, false));
+        assert_eq!(capabilities("t3"), (false, false, false, false));
+        assert_eq!(capabilities("hermes"), (false, false, false, false));
+    }
+}
