@@ -43,6 +43,8 @@ class WindowsCrossPreflightTests(unittest.TestCase):
             cwd=self.checkout,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
         )
 

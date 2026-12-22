@@ -51,7 +51,7 @@ def preflight(root, source):
 
 
 def main():
-    source = json.loads((skill / "model/source.json").read_text())
+    source = json.loads((skill / "model/source.json").read_text(encoding="utf-8"))
     errors, active = preflight(crate, source)
     if errors:
         for error in errors:
@@ -68,7 +68,7 @@ def main():
     command = [sys.executable, str(Path.home() / "git/skills/delegation-skills/shared/scripts/preflight.py"),
                "build", "--crate", "agent-traces", "--", "cargo", "test", "--locked",
                "--test", "commit_evidence_properties", "--", "--include-ignored", "--nocapture", "--test-threads=1"]
-    with (evidence / "cargo.log").open("w") as log:
+    with (evidence / "cargo.log").open("w", encoding="utf-8") as log:
         proc = subprocess.Popen(command, cwd=crate, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         try:
             status = proc.wait(timeout=150)
@@ -80,8 +80,8 @@ def main():
             proc.wait()
             print("INFRASTRUCTURE ERROR: 150-second build/run budget exhausted")
             return 2
-    output = (evidence / "cargo.log").read_text()
-    expected = json.loads((skill / "model/expectations.json").read_text())
+    output = (evidence / "cargo.log").read_text(encoding="utf-8")
+    expected = json.loads((skill / "model/expectations.json").read_text(encoding="utf-8"))
     observed = dict(re.findall(r"test (generated_\w+) \.\.\. .*?(ok|FAILED)(?:\n|$)", output, re.S))
     if set(observed) != set(expected) or status not in (0, 101):
         print(output)
@@ -92,7 +92,7 @@ def main():
         verdict = "holds" if observed[name] == "ok" else "violates"
         print(f"{name}: {verdict}; expected {expectation}")
         matched &= verdict == expectation
-    (evidence / "verdicts.json").write_text(json.dumps(observed, indent=2) + "\n")
+    (evidence / "verdicts.json").write_text(json.dumps(observed, indent=2) + "\n", encoding="utf-8")
     if not matched:
         print(output)
     return 0 if matched else 1
