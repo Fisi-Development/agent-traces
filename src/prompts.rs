@@ -18,6 +18,7 @@ fn machine_prefix(text: &str) -> bool {
         "<command-",
         "Base directory for this skill",
         "[T3 Code: the agent in T3 thread ",
+        "[T3 Code: scheduled task ",
     ]
     .iter()
     .any(|prefix| text.trim_start().starts_with(prefix))

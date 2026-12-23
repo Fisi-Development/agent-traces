@@ -74,7 +74,8 @@ T3-linked sessions use T3 messages: `origin: "t3"` requires `createdBy: "user"`
 and `creationSource` of `web`, `desktop`, or `mobile`. Other sessions use
 `origin: "heuristic"`, excluding subagents, injected notices, skill expansions,
 and machine prefixes, including T3 Code's agent-to-agent notes
-(`[T3 Code: the agent in T3 thread ...`) and its pull request watch updates
+(`[T3 Code: the agent in T3 thread ...`), its scheduled task prompts
+(`[T3 Code: scheduled task ...`) and its pull request watch updates
 (`... which T3 Code is watching for you`, `... so T3 Code stopped watching it`),
 which arrive as user turns in provider sessions T3 has not linked. Non-T3 Claude sessions with an `sdk*` user entrypoint and
 Codex sessions with `session_meta.payload.source: "exec"` classify every user
