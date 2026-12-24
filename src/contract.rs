@@ -88,6 +88,11 @@ fn nullable_text(row: &Value, field: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
+#[cfg(test)]
+thread_local! {
+    static ALIAS_INSPECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn session(ctx: &Context, row: &Session) -> Value {
     session_with_rows(ctx, row, &[])
 }
@@ -137,6 +142,8 @@ pub fn session_with_rows(ctx: &Context, row: &Session, all_rows: &[Session]) -> 
         )
         .map(|index| &remembered[*index]);
     for other in all_rows.iter().chain(remembered_candidates) {
+        #[cfg(test)]
+        ALIAS_INSPECTIONS.set(ALIAS_INSPECTIONS.get() + 1);
         let parent = !s(row, "parent").is_empty()
             && s(row, "parent") == s(other, "id")
             && s(row, "harness") == s(other, "harness");
@@ -511,6 +518,47 @@ mod tests {
         );
         assert_eq!(rows[0], legacy_before_projection);
         assert!(rows[0].get("known_sessions").is_none());
+    }
+
+    #[test]
+    fn indexed_alias_work_is_independent_of_unrelated_rows() {
+        let provider = json!({"harness":"codex","home":"~/.codex","id":"child","parent":"parent"});
+        let parent = json!({"harness":"codex","home":"~/.codex","id":"parent"});
+        let t3 = json!({"harness":"t3","home":"~/.t3","id":"thread","provider":"codex","provider_id":"child"});
+        let project = |count| {
+            let ctx = context();
+            for i in 0..count {
+                ctx.remember(&[
+                    json!({"harness":"t3","home":"~/.t3","id":format!("thread-{i}"),
+                    "provider":"codex","provider_id":format!("other-{i}")}),
+                ]);
+            }
+            ctx.remember(&[provider.clone(), parent.clone()]);
+            ALIAS_INSPECTIONS.set(0);
+            let before = session(&ctx, &provider);
+            ctx.remember(std::slice::from_ref(&t3));
+            let after = session(&ctx, &provider);
+            let reverse = session(&ctx, &t3);
+            let work = ALIAS_INSPECTIONS.get();
+            assert_eq!(work, 4, "inspected candidates with {count} unrelated rows");
+            assert_eq!(
+                before["aliases"],
+                json!([{"relation":"parent","identity":identity(&ctx,&parent)}])
+            );
+            assert_eq!(
+                after["aliases"][1],
+                json!({"relation":"t3_thread","identity":identity(&ctx,&t3)})
+            );
+            assert_eq!(
+                reverse["aliases"][0],
+                json!({"relation":"provider","identity":identity(&ctx,&provider)})
+            );
+            serde_json::to_vec(&[before, after, reverse]).unwrap()
+        };
+        let baseline = project(0);
+        for count in [32, 512, 2048] {
+            assert_eq!(project(count), baseline);
+        }
     }
 
     #[test]
