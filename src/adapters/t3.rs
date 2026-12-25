@@ -27,11 +27,20 @@ pub(crate) struct ResolveMemo {
     rows: Vec<Session>,
 }
 
+enum Threads<'a> {
+    Metadata,
+    All,
+    Lookup(&'a str, &'a HashSet<&'a str>),
+}
+
+fn thread_matches(thread: &str, id: &str, native_matches: &HashSet<&str>) -> bool {
+    thread.starts_with(id)
+        || crate::core::bare_thread_id(thread).starts_with(id)
+        || native_matches.contains(thread)
+}
+
 fn matches_v2(row: &Session, id: &str, native_matches: &HashSet<&str>) -> bool {
-    s(row, "id").starts_with(id)
-        || crate::core::bare_thread_id(s(row, "id")).starts_with(id)
-        || native_matches.contains(s(row, "id"))
-        || s(row, "provider_id").starts_with(id)
+    thread_matches(s(row, "id"), id, native_matches) || s(row, "provider_id").starts_with(id)
 }
 
 impl T3 {
@@ -39,7 +48,7 @@ impl T3 {
     /// a child thread. The normalized sync never opens a T3 message projection.
     pub(crate) fn normalized_sessions(ctx: &Context) -> Result<Vec<Session>> {
         match Self::open_v2(ctx)? {
-            Some(con) => Self.merged(ctx, &con, true),
+            Some(con) => Self.merged(ctx, &con, Threads::Metadata),
             None => Self.query_v1(ctx, "", &[]),
         }
     }
@@ -369,23 +378,32 @@ impl T3 {
             }
         }
     }
-    fn query_v2(
-        ctx: &Context,
-        con: &rusqlite::Connection,
-        metadata_only: bool,
-    ) -> Result<Vec<Session>> {
-        let path = Self::path_v2(ctx);
-        let (latest, messages) = if metadata_only {
-            ("null as latest_user_message_at", "")
-        } else {
-            (
+    fn sessions_sql(scope: &Threads, matches: usize) -> String {
+        let (latest, messages, filter) = match scope {
+            Threads::Metadata => ("null as latest_user_message_at", "", ""),
+            Threads::Lookup(..) if matches > 1 => (
+                "lm.latest_user_message_at",
+                "left join (select thread_id, max(created_at) as latest_user_message_at
+              from orchestration_v2_projection_messages where role='user'
+                and thread_id in (select value from json_each(?1))
+              group by thread_id) lm on lm.thread_id=t.thread_id",
+                " and +t.thread_id in (select value from json_each(?1))",
+            ),
+            Threads::Lookup(..) => (
+                "(select max(m.created_at) from orchestration_v2_projection_messages m
+                  where m.thread_id=t.thread_id and m.role='user') as latest_user_message_at",
+                "",
+                " and t.thread_id in (select value from json_each(?1))",
+            ),
+            Threads::All => (
                 "lm.latest_user_message_at",
                 "left join (select thread_id, max(created_at) as latest_user_message_at
               from orchestration_v2_projection_messages where role='user'
               group by thread_id) lm on lm.thread_id=t.thread_id",
-            )
+                "",
+            ),
         };
-        let rows = db::query(con, &format!("
+        format!("
             select t.thread_id, t.title, t.created_at, t.updated_at, t.archived_at,
               t.provider_instance_id, t.payload_json, p.workspace_root,
               {latest},
@@ -404,8 +422,32 @@ impl T3 {
                where thread_id=t.thread_id
                  and coalesce(json_extract(payload_json,'$.nativeThreadRef.nativeId'),'') <> ''
                order by updated_at desc limit 1))
-            where t.deleted_at is null"), &[])
-            .inspect_err(|e| db::report(ctx, "t3", &path, e))?;
+            where t.deleted_at is null{filter}")
+    }
+    fn query_v2(
+        ctx: &Context,
+        con: &rusqlite::Connection,
+        scope: Threads,
+        ids: &HashSet<&str>,
+    ) -> Result<Vec<Session>> {
+        let path = Self::path_v2(ctx);
+        let (sql, args) = if let Threads::Lookup(id, native) = scope {
+            let selected: Vec<_> = ids
+                .iter()
+                .filter(|t| thread_matches(t, id, native))
+                .collect();
+            if selected.len() > 1 && selected.len() == ids.len() {
+                (Self::sessions_sql(&Threads::All, 0), Vec::new())
+            } else {
+                (
+                    Self::sessions_sql(&scope, selected.len()),
+                    vec![json!(selected)],
+                )
+            }
+        } else {
+            (Self::sessions_sql(&scope, 0), Vec::new())
+        };
+        let rows = db::query(con, &sql, &args).inspect_err(|e| db::report(ctx, "t3", &path, e))?;
         ctx.cover("t3", Some(&path), "sessions", "read", None);
         Ok(rows.iter().map(|r| {
             let thread = s(r, "thread_id");
@@ -429,7 +471,7 @@ impl T3 {
         &self,
         ctx: &Context,
         con: &rusqlite::Connection,
-        metadata_only: bool,
+        scope: Threads,
     ) -> Result<Vec<Session>> {
         let ids = db::query(
             con,
@@ -437,7 +479,7 @@ impl T3 {
             &[],
         )?;
         let ids: HashSet<_> = ids.iter().map(|r| s(r, "thread_id")).collect();
-        let mut rows = Self::query_v2(ctx, con, metadata_only)?;
+        let mut rows = Self::query_v2(ctx, con, scope, &ids)?;
         rows.extend(
             self.query_v1(ctx, "", &[])?
                 .into_iter()
@@ -572,7 +614,7 @@ impl StoreAdapter for T3 {
         _subagents: bool,
     ) -> Result<Vec<Session>> {
         let mut rows = match Self::open_v2(ctx)? {
-            Some(con) => self.merged(ctx, &con, false)?,
+            Some(con) => self.merged(ctx, &con, Threads::All)?,
             None => self.query_v1(ctx, "", &[])?,
         };
         if let Some(since) = since {
@@ -600,7 +642,7 @@ impl StoreAdapter for T3 {
                 .collect();
                 *memo = Some(ResolveMemo {
                     native_threads,
-                    rows: self.merged(ctx, &con, false)?,
+                    rows: self.merged(ctx, &con, Threads::All)?,
                 });
             }
             if let Some(memo) = memo.as_ref() {
@@ -624,7 +666,7 @@ impl StoreAdapter for T3 {
                 &[json!(id), json!(id)],
             )?;
             let ids: HashSet<_> = matches.iter().map(|r| s(r, "thread_id")).collect();
-            let mut rows = self.merged(ctx, &con, false)?;
+            let mut rows = self.merged(ctx, &con, Threads::Lookup(id, &ids))?;
             rows.retain(|r| matches_v2(r, id, &ids));
             return Ok(rows);
         }
@@ -1154,6 +1196,147 @@ INSERT INTO projection_threads VALUES('shadow','V1 shadow',NULL,NULL,'2026-01-01
         assert!(rows.iter().all(|r| r["id"] != "shadow"));
         let since = parse_ts(&json!("2026-01-05T00:00:00Z")).unwrap();
         assert_eq!(T3.sessions(&f.ctx, Some(since), false).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn v2_lookup_matches_full_listing_across_aliases_and_store_versions() {
+        let f = Fixture::new();
+        let v1 = f.v1();
+        v1.execute(
+            "insert into provider_session_runtime values ('shadow','codex','local','{\"threadId\":\"only-in-v1\"}','idle')",
+            [],
+        )
+        .unwrap();
+        for name in [
+            "mcp:zeta",
+            "zeta",
+            "thread:zeta-1",
+            "M:ö_%",
+            "4:zeta",
+            "shadow",
+        ] {
+            f.thread(name);
+        }
+        f.con.execute(
+            "update orchestration_v2_projection_threads set deleted_at='2026-01-01' where thread_id='shadow'",
+            [],
+        ).unwrap();
+        f.provider("past", "mcp:zeta", "prior-1", "codex", "2026-01-01");
+        f.provider("live", "mcp:zeta", "current", "codex", "2026-01-02");
+        f.provider("other", "4:zeta", "zeta", "codex", "2026-01-02");
+        f.message("mcp:zeta", "user", "test", "2026-01-06");
+        f.message("mcp:zeta", "assistant", "answer", "2026-01-07");
+        f.con.execute_batch(
+            "create unique index by_id on orchestration_v2_projection_threads(thread_id);
+             create index by_message on orchestration_v2_projection_messages(thread_id,created_at);",
+        ).unwrap();
+        let mut reference = Context::from_env();
+        reference.home = f.ctx.home.clone();
+        reference.memo_stores.set(true);
+        for id in [
+            "missing",
+            "legacy",
+            "only-in-v1",
+            "shadow",
+            "prior",
+            "current",
+            "M:",
+            "ö_%",
+            "ZETA",
+            "zeta",
+            "mcp:z",
+            "thread:",
+            "%",
+            "",
+        ] {
+            assert_eq!(
+                T3.resolve(&f.ctx, id).unwrap(),
+                T3.resolve(&reference, id).unwrap(),
+                "{id:?}"
+            );
+        }
+        assert_eq!(
+            T3.resolve(&f.ctx, "prior").unwrap()[0]["updated"],
+            "2026-01-06"
+        );
+        assert!(T3.resolve(&f.ctx, "only-in-v1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn v2_lookup_works_without_a_rowid() {
+        let f = Fixture::new();
+        f.con.execute_batch(
+            "alter table orchestration_v2_projection_threads rename to previous_threads;
+             create table orchestration_v2_projection_threads(
+                thread_id text primary key, project_id text, title text, active_provider_thread_id text,
+                created_at text, updated_at text, archived_at text, deleted_at text,
+                payload_json text, provider_instance_id text) without rowid;",
+        ).unwrap();
+        f.thread("match:b");
+        f.thread("match:a");
+        assert_eq!(T3.resolve(&f.ctx, "match:b").unwrap()[0]["id"], "match:b");
+        assert_eq!(
+            T3.resolve(&f.ctx, "match:").unwrap(),
+            T3.sessions(&f.ctx, None, false).unwrap()
+        );
+        f.thread("unrelated");
+        let expected: Vec<_> = T3
+            .sessions(&f.ctx, None, false)
+            .unwrap()
+            .into_iter()
+            .filter(|row| s(row, "id").starts_with("match:"))
+            .collect();
+        assert_eq!(T3.resolve(&f.ctx, "match:").unwrap(), expected);
+    }
+
+    #[test]
+    fn v2_lookup_uses_a_message_index_for_each_match() {
+        let f = Fixture::new();
+        f.con.execute_batch(
+            "create unique index by_id on orchestration_v2_projection_threads(thread_id);
+             alter table orchestration_v2_projection_messages add column message_id text;
+             create index by_message on orchestration_v2_projection_messages(thread_id,created_at,message_id);",
+        ).unwrap();
+        let sql = T3::sessions_sql(&Threads::Lookup("one", &HashSet::new()), 1);
+        let plan = db::query(
+            &f.con,
+            &format!("explain query plan {sql}"),
+            &[json!(["one"])],
+        )
+        .unwrap();
+        let steps: Vec<_> = plan.iter().map(|r| s(r, "detail")).collect();
+        assert!(
+            steps
+                .iter()
+                .any(|s| s.starts_with("SEARCH m USING INDEX by_message (thread_id=?)")),
+            "{steps:?}"
+        );
+        assert!(
+            !steps
+                .iter()
+                .any(|s| s.starts_with("SCAN m ") || *s == "SCAN m"),
+            "{steps:?}"
+        );
+    }
+
+    #[test]
+    fn v2_lookup_reports_only_the_thread_payloads_it_reads() {
+        let f = Fixture::new();
+        f.thread("intact");
+        f.thread("damaged");
+        f.con.execute("update orchestration_v2_projection_threads set payload_json='{' where thread_id='damaged'", []).unwrap();
+        assert!(T3.resolve(&f.ctx, "missing").unwrap().is_empty());
+        assert!(
+            f.ctx
+                .coverage
+                .borrow()
+                .iter()
+                .any(|c| c.harness == "t3" && c.capability == "sessions" && c.status == "read")
+        );
+        assert_eq!(T3.resolve(&f.ctx, "intact").unwrap().len(), 1);
+        assert!(f.ctx.diagnostics.borrow().is_empty());
+        assert_eq!(T3.resolve(&f.ctx, "damaged").unwrap().len(), 1);
+        assert_eq!(f.ctx.diagnostics.borrow()[0].code, "malformed_record");
     }
 
     #[test]
