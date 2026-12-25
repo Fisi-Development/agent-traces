@@ -28,6 +28,7 @@ CREATE TABLE events(
 CREATE INDEX events_session_seq ON events(session_id,host,seq);
 CREATE INDEX events_ts ON events(ts DESC);
 CREATE INDEX events_calls ON events(session_id,host,tool_use_id,role);
+CREATE INDEX events_personal_signals ON events(session_id,seq,is_error,tool_name,scope) WHERE scope = 'personal' AND (is_error OR tool_name IS NOT NULL);
 CREATE VIRTUAL TABLE events_fts USING fts5(text, tool_input, content='events', content_rowid='rowid', tokenize='unicode61');
 CREATE TRIGGER events_ai AFTER INSERT ON events BEGIN
   INSERT INTO events_fts(rowid,text,tool_input) VALUES(new.rowid,new.text,new.tool_input);

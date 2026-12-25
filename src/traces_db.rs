@@ -140,6 +140,15 @@ fn has_source_stats_column(con: &Connection, name: &str) -> bool {
     table_columns(con, "source_stats").is_ok_and(|columns| columns.contains(name))
 }
 
+fn has_index(con: &Connection, name: &str) -> bool {
+    con.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?)",
+        [name],
+        |row| row.get(0),
+    )
+    .unwrap_or(false)
+}
+
 fn open_writer(path: &Path) -> Result<Connection> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -162,6 +171,7 @@ fn open_writer(path: &Path) -> Result<Connection> {
         schema_version(&con)? == SCHEMA_VERSION.to_string()
             && has_source_stats_column(&con, "ctime_ns")
             && has_source_stats_column(&con, "stat_skip_ok")
+            && has_index(&con, "events_personal_signals")
     } else {
         false
     };
@@ -206,6 +216,12 @@ fn open_writer(path: &Path) -> Result<Connection> {
         } else if !has_source_stats_column(&tx, "stat_skip_ok") {
             tx.execute_batch(
                 "ALTER TABLE source_stats ADD COLUMN stat_skip_ok INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
+        if !has_index(&tx, "events_personal_signals") {
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS events_personal_signals ON events(session_id,seq,is_error,tool_name,scope)
+                 WHERE scope = 'personal' AND (is_error OR tool_name IS NOT NULL);",
             )?;
         }
         tx.commit()?;
@@ -4626,6 +4642,21 @@ mod tests {
         assert!(extract_commit_shas("[main 123456] Too short").is_empty());
         assert!(extract_commit_shas("  [main deadbeef] Indented line").is_empty());
         assert!(extract_commit_shas(&format!("[main {}] Too long", "a".repeat(41))).is_empty());
+    }
+
+    #[test]
+    fn writer_creates_and_restores_personal_signals_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("traces.sqlite");
+        let con = open_writer(&path).unwrap();
+        assert_eq!(schema_version(&con).unwrap(), "2");
+        assert!(has_index(&con, "events_personal_signals"));
+        con.execute_batch("DROP INDEX events_personal_signals")
+            .unwrap();
+        drop(con);
+
+        let migrated = open_writer(&path).unwrap();
+        assert!(has_index(&migrated, "events_personal_signals"));
     }
 
     #[test]
