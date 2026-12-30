@@ -600,7 +600,10 @@ fn events_time_filters_warn_without_indexed_selectors() {
         "sequence",
     ]);
     assert!(fields.status.success());
-    assert_eq!(String::from_utf8_lossy(&fields.stdout), "7\n");
+    assert_eq!(
+        String::from_utf8_lossy(&fields.stdout).replace("\r\n", "\n"),
+        "7\n"
+    );
     assert!(String::from_utf8_lossy(&fields.stderr).contains("scans the whole events table"));
     for extra in [["--thread", "a"], ["--after-seq", "0"]] {
         let mut args = window.to_vec();

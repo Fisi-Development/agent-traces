@@ -16,7 +16,11 @@ fn parse_roster(label: &str, text: &str, start: &str, end: &str) -> Vec<String> 
         .split_once(end)
         .unwrap_or_else(|| panic!("{label}: unterminated adapter list"))
         .0;
-    let normalized = list.replace('\n', " ").to_lowercase().replace(" and ", ",");
+    let normalized = list
+        .replace("\r\n", " ")
+        .replace('\n', " ")
+        .to_lowercase()
+        .replace(" and ", ",");
     normalized
         .split(',')
         .map(str::trim)
@@ -115,4 +119,14 @@ fn roster_check_rejects_stale_duplicate_and_missing_names() {
         missing_errors,
         vec!["missing: omit expected harness hermes"]
     );
+}
+
+#[test]
+fn wrapped_roster_reads_the_same_with_lf_and_crlf() {
+    let lf = "adapters are Claude Code, Codex, T3 Code,\nOpenCode, Grok, Antigravity, and\nHermes.";
+    let crlf = lf.replace('\n', "\r\n");
+    for (label, text) in [("lf", lf), ("crlf", crlf.as_str())] {
+        let parsed = parse_roster(label, text, "adapters are ", ".");
+        assert_eq!(parsed, EXPECTED_ROSTER, "{label}");
+    }
 }
