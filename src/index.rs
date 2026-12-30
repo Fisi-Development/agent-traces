@@ -391,12 +391,9 @@ impl Index {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Status::Gone),
             Err(_) => return Err(Status::Skipped),
         };
-        let size = meta.len() as i64;
-        let mtime_ns = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos() as i64);
+        let stamp = crate::traces_db::file_stamp(&meta);
+        let size = stamp.size as i64;
+        let mtime_ns = stamp.mtime_ns;
         let compressed = jsonl::is_compressed(&real);
         let mode = if harness == "claude" {
             format!(
@@ -641,12 +638,8 @@ impl Index {
     fn events_of(&self, ctx: &Context, key: &str) -> Option<Vec<Event>> {
         let stored = Self::stored(&self.conn, key).ok()??;
         let meta = std::fs::metadata(jsonl::locate(&ctx.expand(key))).ok()?;
-        let mtime_ns = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos() as i64);
-        if (meta.len() as i64, mtime_ns) != (stored.size, stored.mtime_ns) {
+        let stamp = crate::traces_db::file_stamp(&meta);
+        if (stamp.size as i64, stamp.mtime_ns) != (stored.size, stored.mtime_ns) {
             return None;
         }
         let mut statement = self

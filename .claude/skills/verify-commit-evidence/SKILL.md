@@ -56,7 +56,7 @@ property fails. No baseline findings are expected.
 
 ## What the model covers
 
-Sync commit: `221741380c965ddf92d7ea3aadd016c4e4284906`.
+Sync commit: `dc02b63a1a029fdc10b8610efc33a262398a14d2`.
 Move it forward only after confirming that the generators and expectations
 still describe the covered code. The code-level harness is
 `tests/commit_evidence_properties.rs`; there is no separate state-machine model.

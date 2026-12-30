@@ -204,18 +204,8 @@ pub fn gather(ctx: &Context, filters: &Filters) -> Result<Vec<Session>> {
 pub(crate) fn local_host() -> &'static str {
     static HOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     HOST.get_or_init(|| {
-        std::env::var("AGENT_TRACES_HOST")
-            .ok()
-            .filter(|h| !h.trim().is_empty())
-            .or_else(|| std::env::var("COMPUTERNAME").ok())
-            .or_else(|| {
-                std::process::Command::new("hostname")
-                    .output()
-                    .ok()
-                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            })
+        crate::util::host_name(None)
             .unwrap_or_default()
-            .trim()
             .split('.')
             .next()
             .unwrap_or("")
@@ -710,17 +700,7 @@ fn physical_path(path: &std::path::Path) -> std::path::PathBuf {
     out
 }
 fn clean(path: &std::path::Path) -> std::path::PathBuf {
-    let mut p = std::path::PathBuf::new();
-    for c in path.components() {
-        match c {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                p.pop();
-            }
-            _ => p.push(c),
-        }
-    }
-    p
+    crate::util::normalize_path(path)
 }
 
 #[cfg(test)]

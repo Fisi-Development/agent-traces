@@ -1,6 +1,6 @@
 use crate::{
     adapters::StoreAdapter,
-    context::Context,
+    context::{CodexScan, Context},
     model::{Event, Session},
     storage::{jsonl, sqlite as db},
     util::{
@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
 };
 pub struct Codex;
-fn dirs(path: &Path) -> Vec<PathBuf> {
+fn quiet_dirs(path: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(path)
         .into_iter()
         .flatten()
@@ -24,6 +24,130 @@ fn dirs(path: &Path) -> Vec<PathBuf> {
         .map(|e| e.path())
         .filter(|p| p.is_dir())
         .collect()
+}
+fn children(scan: &mut CodexScan, root: &Path, prefix: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                scan.unlisted.insert(root.to_path_buf());
+            }
+            return out;
+        }
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(prefix) {
+            continue;
+        }
+        let path = root.join(entry.file_name());
+        let kind = entry.file_type().ok();
+        let is_dir = kind.as_ref().is_some_and(|kind| kind.is_dir());
+        let is_symlink = kind.as_ref().is_some_and(|kind| kind.is_symlink());
+        let is_file = kind.as_ref().is_some_and(|kind| kind.is_file());
+        if is_dir {
+            out.push(path);
+        } else if is_symlink || !is_file {
+            match std::fs::metadata(&path) {
+                Ok(meta) => {
+                    if meta.is_dir() {
+                        out.push(path);
+                    }
+                }
+                Err(error) => {
+                    let not_found = error.kind() == std::io::ErrorKind::NotFound;
+                    if is_symlink || !not_found {
+                        scan.blocked.insert(path.clone());
+                    }
+                    if !prefix.is_empty() && !not_found {
+                        scan.unlisted.insert(path.clone());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+fn codex_places(ctx: &Context) -> CodexScan {
+    let mut scan = CodexScan::default();
+    let mut candidates = Vec::new();
+    #[cfg(test)]
+    let codex_home = match &ctx.codex_home {
+        Some(value) => value.clone(),
+        None => std::env::var_os("CODEX_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
+    };
+    #[cfg(not(test))]
+    let codex_home = std::env::var_os("CODEX_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    if let Some(h) = codex_home {
+        candidates.push(h);
+    }
+    candidates.push(ctx.home.join(".codex"));
+    let roots = children(&mut scan, &ctx.home, ".codex");
+    for root in &roots {
+        candidates.push(root.clone());
+    }
+    for root in &roots {
+        candidates.extend(children(&mut scan, root, ""));
+    }
+    let settings = ctx.t3_settings();
+    if let Some(instances) = settings["providerInstances"].as_object() {
+        for v in instances.values() {
+            if s(v, "driver") == "codex" {
+                let home = s(&v["config"], "homePath").trim();
+                if !home.is_empty() {
+                    candidates.push(ctx.expand(home));
+                }
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    for p in candidates {
+        let index = p.join("state_5.sqlite");
+        let indexed = if ctx.normalized_sync.get() {
+            match std::fs::symlink_metadata(&index) {
+                Ok(_) => true,
+                Err(error) => {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        scan.blocked.insert(p.clone());
+                    }
+                    false
+                }
+            }
+        } else {
+            index.exists()
+        };
+        let key = if indexed {
+            index
+        } else {
+            let sessions = p.join("sessions");
+            if !quiet_dirs(&sessions).iter().any(|dir| {
+                let n = dir.file_name().unwrap_or_default().to_string_lossy();
+                n.len() == 4 && n.starts_with("20") && n.chars().all(|c| c.is_ascii_digit())
+            }) {
+                continue;
+            }
+            sessions
+        };
+        let resolved = std::fs::canonicalize(&key)
+            .unwrap_or(key)
+            .to_string_lossy()
+            .into_owned();
+        let resolved = if cfg!(windows) {
+            resolved.to_lowercase()
+        } else {
+            resolved
+        };
+        if seen.insert(resolved) {
+            scan.homes.push(p);
+        }
+    }
+    scan
 }
 /// Two Codex homes can index the same thread and transcript (a copied or
 /// migrated state_5.sqlite). Keeps one row per id and transcript, preferring
@@ -105,21 +229,24 @@ fn one_row_per_transcript(ctx: &Context, rows: Vec<Session>) -> Vec<Session> {
     out
 }
 impl Codex {
-    fn rows(
+    fn index_rows(
         &self,
         ctx: &Context,
         home: &Path,
         filter: &str,
         args: &[Value],
-    ) -> Result<Vec<Session>> {
+    ) -> Option<Vec<Session>> {
         let path = home.join("state_5.sqlite");
-        if !path.exists() {
-            return Ok(vec![]);
+        if ctx.normalized_sync.get() {
+            if let Err(error) = std::fs::symlink_metadata(&path)
+                && error.kind() == std::io::ErrorKind::NotFound
+            {
+                return Some(vec![]);
+            }
+        } else if !path.exists() {
+            return Some(vec![]);
         }
-        let con = match db::open(ctx, "codex", &path) {
-            Ok(c) => c,
-            Err(_) => return Ok(vec![]),
-        };
+        let con = db::open(ctx, "codex", &path).ok()?;
         let result = (|| -> Result<Vec<Session>> {
             let rows = db::query(&con, &format!("select * from threads {filter}"), args)?;
             let mut parents = HashMap::new();
@@ -144,13 +271,22 @@ impl Codex {
         match result {
             Ok(r) => {
                 ctx.cover("codex", Some(&path), "sessions", "read", None);
-                Ok(r)
+                Some(r)
             }
             Err(e) => {
                 db::report(ctx, "codex", &path, &e);
-                Ok(vec![])
+                None
             }
         }
+    }
+    fn rows(
+        &self,
+        ctx: &Context,
+        home: &Path,
+        filter: &str,
+        args: &[Value],
+    ) -> Result<Vec<Session>> {
+        Ok(self.index_rows(ctx, home, filter, args).unwrap_or_default())
     }
     fn from_rollout(ctx: &Context, home: &Path, path: &Path) -> Session {
         let rec = jsonl::records(ctx, path, 0, None)
@@ -244,17 +380,23 @@ impl Codex {
         let (mut paths, mut stale) = (HashSet::new(), HashSet::new());
         for home in homes {
             let index = home.join("state_5.sqlite");
-            if index.exists()
-                && let Ok(con) = db::open(ctx, "codex", &index)
-                && let Ok(rows) = db::query(&con, "select id,rollout_path from threads", &[])
-            {
-                for r in rows {
-                    let path = ctx.expand(s(&r, "rollout_path"));
-                    if !jsonl::exists(&path) {
-                        stale.insert(s(&r, "id").to_owned());
+            if !index.exists() {
+                continue;
+            }
+            let Ok(con) = db::open(ctx, "codex", &index) else {
+                continue;
+            };
+            match db::query(&con, "select id,rollout_path from threads", &[]) {
+                Ok(rows) => {
+                    for r in rows {
+                        let path = ctx.expand(s(&r, "rollout_path"));
+                        if !jsonl::exists(&path) {
+                            stale.insert(s(&r, "id").to_owned());
+                        }
+                        paths.insert(Self::transcript_cached(ctx, &path, dir_cache));
                     }
-                    paths.insert(Self::transcript_cached(ctx, &path, dir_cache));
                 }
+                Err(error) => db::report(ctx, "codex", &index, &error),
             }
         }
         (paths, stale)
@@ -324,63 +466,7 @@ impl StoreAdapter for Codex {
         true
     }
     fn homes(&self, ctx: &Context) -> Vec<PathBuf> {
-        let mut candidates = Vec::new();
-        if let Some(h) = std::env::var_os("CODEX_HOME").filter(|s| !s.is_empty()) {
-            candidates.push(PathBuf::from(h));
-        }
-        candidates.push(ctx.home.join(".codex"));
-        let roots = dirs(&ctx.home)
-            .into_iter()
-            .filter(|p| {
-                p.file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .starts_with(".codex")
-            })
-            .collect::<Vec<_>>();
-        candidates.extend(roots.clone());
-        for root in roots {
-            candidates.extend(dirs(&root));
-        }
-        let settings = ctx.t3_settings();
-        if let Some(instances) = settings["providerInstances"].as_object() {
-            for v in instances.values() {
-                if s(v, "driver") == "codex" {
-                    let home = s(&v["config"], "homePath").trim();
-                    if !home.is_empty() {
-                        candidates.push(ctx.expand(home));
-                    }
-                }
-            }
-        }
-        let mut seen = HashSet::new();
-        candidates
-            .into_iter()
-            .filter(|p| {
-                let index = p.join("state_5.sqlite");
-                let key = if index.exists() {
-                    index
-                } else {
-                    let sessions = p.join("sessions");
-                    if !dirs(&sessions).iter().any(|p| {
-                        let n = p.file_name().unwrap_or_default().to_string_lossy();
-                        n.len() == 4 && n.starts_with("20") && n.chars().all(|c| c.is_ascii_digit())
-                    }) {
-                        return false;
-                    }
-                    sessions
-                };
-                let resolved = std::fs::canonicalize(&key)
-                    .unwrap_or(key)
-                    .to_string_lossy()
-                    .into_owned();
-                seen.insert(if cfg!(windows) {
-                    resolved.to_lowercase()
-                } else {
-                    resolved
-                })
-            })
-            .collect()
+        codex_places(ctx).homes
     }
     fn sessions(
         &self,
@@ -389,23 +475,34 @@ impl StoreAdapter for Codex {
         subagents: bool,
     ) -> Result<Vec<Session>> {
         let mut out = Vec::new();
-        let homes = self.homes(ctx);
+        let places = codex_places(ctx);
+        let homes = places.homes.clone();
+        if ctx.normalized_sync.get() {
+            *ctx.codex_scan.borrow_mut() = places;
+        }
         let mut dir_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
         let indexed = if let Some(t) = since {
             let indexed = Self::indexed(ctx, &homes, &mut dir_cache);
             for home in &homes {
-                out.extend(self.rows(
-                    ctx,
-                    home,
-                    "where updated_at >= ?",
-                    &[json!(t.timestamp())],
-                )?);
+                match self.index_rows(ctx, home, "where updated_at >= ?", &[json!(t.timestamp())]) {
+                    Some(rows) => out.extend(rows),
+                    None => {
+                        if ctx.normalized_sync.get() {
+                            ctx.codex_scan.borrow_mut().held.insert(home.clone());
+                        }
+                    }
+                }
             }
             indexed
         } else {
             let (mut paths, mut stale) = (HashSet::new(), HashSet::new());
             for home in &homes {
-                let rows = self.rows(ctx, home, "", &[])?;
+                let Some(rows) = self.index_rows(ctx, home, "", &[]) else {
+                    if ctx.normalized_sync.get() {
+                        ctx.codex_scan.borrow_mut().held.insert(home.clone());
+                    }
+                    continue;
+                };
                 for r in &rows {
                     let raw = s(r, "path");
                     if !raw.is_empty() {
@@ -420,7 +517,11 @@ impl StoreAdapter for Codex {
             }
             (paths, stale)
         };
+        let held = ctx.codex_scan.borrow().held.clone();
         for home in &homes {
+            if held.contains(home) {
+                continue;
+            }
             out.extend(Self::unindexed(ctx, home, since, &indexed, &mut dir_cache));
         }
         if !subagents {
@@ -1254,5 +1355,41 @@ mod database_tests {
         let rows = Codex.sessions(&ctx, None, false).unwrap();
         let hits: Vec<_> = rows.iter().filter(|r| r["id"] == id).collect();
         assert_eq!(hits.len(), 1, "{rows:?}");
+    }
+    #[test]
+    fn unreadable_index_holds_profile_instead_of_listing_loose_rollouts() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join(".codex");
+        let day = home.join("sessions/2026/11/20");
+        std::fs::create_dir_all(&day).unwrap();
+        let id = "019eb9ff-338d-79e2-8be3-8444bb8fb123";
+        std::fs::write(
+            day.join(format!("rollout-2026-11-20T10-00-00-{id}.jsonl")),
+            format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\"}}}}\n"),
+        )
+        .unwrap();
+        let con = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+        con.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE other(id TEXT);")
+            .unwrap();
+        drop(con);
+        let mut ctx = Context::from_env();
+        ctx.home = dir.path().into();
+        ctx.codex_home = Some(None);
+        ctx.normalized_sync.set(true);
+        let rows = Codex.sessions(&ctx, None, true).unwrap();
+        assert!(rows.is_empty(), "{rows:?}");
+        assert!(ctx.codex_scan.borrow().held.contains(&home));
+        assert!(
+            ctx.coverage
+                .borrow()
+                .iter()
+                .any(|c| { c.harness == "codex" && c.status == "unreadable" })
+        );
+        assert!(
+            ctx.diagnostics
+                .borrow()
+                .iter()
+                .any(|d| d.code == "store_unreadable")
+        );
     }
 }

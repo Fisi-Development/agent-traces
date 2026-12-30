@@ -50,7 +50,8 @@ def preflight(root, source):
     return errors, active
 
 
-def main():
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
     source = json.loads((skill / "model/source.json").read_text(encoding="utf-8"))
     errors, active = preflight(crate, source)
     if errors:
@@ -58,6 +59,8 @@ def main():
             print(f"SOURCE DRIFT: {error}")
         print("Review coverage before renewing model/source.json")
         return 2
+    if "--check-only" in argv:
+        return 0
     if active:
         print(f"REAL SOURCE MUTATION: {active}")
 

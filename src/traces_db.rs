@@ -241,71 +241,8 @@ fn open_writer(path: &Path) -> Result<Connection> {
 }
 
 fn host(ctx: &Context) -> String {
-    let machine = ctx.host_id.clone().or_else(machine_name);
+    let machine = crate::util::host_name(ctx.host_id.as_deref());
     crate::scrub::scrub(machine.as_deref().unwrap_or("local"))
-}
-
-#[cfg(target_os = "macos")]
-fn machine_name() -> Option<String> {
-    mac_host_name(scutil("HostName"), || scutil("LocalHostName"))
-        .or_else(sysinfo::System::host_name)
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn machine_name() -> Option<String> {
-    sysinfo::System::host_name()
-}
-
-#[cfg(windows)]
-fn machine_name() -> Option<String> {
-    std::env::var("COMPUTERNAME").ok()
-}
-
-#[cfg(not(any(windows, unix)))]
-fn machine_name() -> Option<String> {
-    None
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn mac_host_name(
-    host_name: Option<String>,
-    local_host_name: impl FnOnce() -> Option<String>,
-) -> Option<String> {
-    host_name.or_else(|| local_host_name().map(|name| format!("{name}.local")))
-}
-
-#[cfg(target_os = "macos")]
-fn scutil(key: &str) -> Option<String> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-    let mut child = Command::new("/usr/sbin/scutil")
-        .args(["--get", key])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(10))
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    };
-    if !status.success() {
-        return None;
-    }
-    let mut buf = Vec::new();
-    child.stdout.take()?.read_to_end(&mut buf).ok()?;
-    let name = String::from_utf8(buf).ok()?.trim().to_string();
-    (!name.is_empty()).then_some(name)
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -4187,6 +4124,98 @@ fn sync_antigravity(
     Ok(seen)
 }
 
+fn codex_unseen_owner(
+    con: &Connection,
+    ctx: &Context,
+    machine: &str,
+    rows: &[Session],
+    pinned: &HashMap<String, String>,
+    homes: &[PathBuf],
+) -> Result<bool> {
+    if rows.is_empty() {
+        return Ok(con
+            .prepare_cached("SELECT 1 FROM sessions WHERE harness='codex' LIMIT 1")?
+            .query_row([], |_| Ok(()))
+            .optional()?
+            .is_some());
+    }
+    for row in rows {
+        let raw = s(row, "id");
+        let Some(owner) = pinned.get(&crate::scrub::scrub(raw)) else {
+            continue;
+        };
+        if owner == &source_key(machine, "codex", s(row, "home"), raw) {
+            continue;
+        }
+        let visible = homes
+            .iter()
+            .any(|home| owner == &source_key(machine, "codex", &ctx.tilde(home), raw));
+        if !visible {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn codex_owners(
+    ctx: &Context,
+    con: &Connection,
+    cache: &SyncCache,
+    machine: &str,
+    rows: &[Session],
+) -> Result<HashMap<String, String>> {
+    let (blocked, unlisted, held, homes) = {
+        let scan = ctx.codex_scan.borrow();
+        (
+            scan.blocked.iter().cloned().collect::<Vec<_>>(),
+            scan.unlisted.iter().cloned().collect::<Vec<_>>(),
+            scan.held.clone(),
+            scan.homes.clone(),
+        )
+    };
+    if held.is_empty() && blocked.is_empty() && unlisted.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut pinned: HashMap<String, String> = HashMap::new();
+    let mut held = held;
+    for (key, cached) in &cache.sources {
+        if !cached.owner_matches {
+            continue;
+        }
+        pinned.insert(cached.session_id.clone(), key.clone());
+        for home in &blocked {
+            if !held.contains(home)
+                && key == &source_key(machine, "codex", &ctx.tilde(home), &cached.session_id)
+            {
+                held.insert(home.clone());
+                ctx.diagnostic(
+                    "store_unreadable",
+                    Some("codex"),
+                    Some(home),
+                    "cannot inspect a previously synced Codex profile",
+                );
+            }
+        }
+    }
+    if held.is_empty()
+        && !unlisted.is_empty()
+        && codex_unseen_owner(con, ctx, machine, rows, &pinned, &homes)?
+    {
+        held = unlisted.iter().cloned().collect();
+        ctx.diagnostic(
+            "store_unreadable",
+            Some("codex"),
+            None,
+            "cannot verify the saved source while Codex profile discovery is incomplete",
+        );
+    }
+    ctx.codex_scan.borrow_mut().held = held;
+    if ctx.codex_scan.borrow().held.is_empty() {
+        return Ok(HashMap::new());
+    }
+    Ok(pinned)
+}
+
 pub fn sync(
     ctx: &Context,
     db: Option<&Path>,
@@ -4277,10 +4306,23 @@ pub fn sync(
                 );
                 continue;
             };
+            let pinned = if harness == "codex" {
+                codex_owners(ctx, &con, &cache, &machine, &rows)?
+            } else {
+                HashMap::new()
+            };
             let mut seen = HashSet::with_capacity(rows.len());
             let mut batch: Vec<BatchItem<'_>> = Vec::new();
             for idx in 0..rows.len() {
-                if !seen.insert(s(&rows[idx], "id").to_owned()) {
+                let raw = s(&rows[idx], "id").to_owned();
+                if !pinned.is_empty()
+                    && pinned.get(&crate::scrub::scrub(&raw)).is_some_and(|owner| {
+                        owner != &source_key(&machine, harness, s(&rows[idx], "home"), &raw)
+                    })
+                {
+                    continue;
+                }
+                if !seen.insert(raw) {
                     continue;
                 }
                 scanned += 1;
@@ -4377,6 +4419,12 @@ pub fn sync(
         if harness == "claude" {
             stats["unparsed_deliveries"] = json!(gaps);
         }
+        if harness == "codex" {
+            let held = ctx.codex_scan.borrow().held.len();
+            if held > 0 {
+                stats["held_locations"] = json!(held);
+            }
+        }
         if replay.pending > 0 {
             stats["replay_pending"] = json!(replay.pending);
         }
@@ -4424,22 +4472,6 @@ fn repo_root(cwd: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn mac_host_ignores_the_dhcp_name_and_keeps_the_local_host_name() {
-        assert_eq!(
-            mac_host_name(None, || Some("mac-one".into())).as_deref(),
-            Some("mac-one.local")
-        );
-        assert_eq!(
-            mac_host_name(Some("studio.example".into()), || {
-                panic!("LocalHostName looked up although HostName is set")
-            })
-            .as_deref(),
-            Some("studio.example")
-        );
-        assert_eq!(mac_host_name(None, || None), None);
-    }
 
     #[test]
     fn host_id_wins_over_the_machine_name() {

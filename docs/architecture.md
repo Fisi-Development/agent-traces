@@ -27,7 +27,7 @@ Output and caches are outside session stores. Artifact writes use a temporary
 file in the destination directory followed by rename, with source-root and
 observed-source guards. SQLite uses read-only open flags and normal WAL reader
 coordination; it never changes journal mode or requests immutable/nolock reads.
-No runtime command shells out to Python, rg, SQLite, or another executable.
+No runtime command invokes Python, Ruby, rg, or SQLite. The only external subprocesses are `git` for commit evidence and `/usr/sbin/scutil` for macOS host naming; a source test rejects any other `Command::new` call site under `src/`.
 
 Synthetic fixtures feed the native CLI through subprocesses. The parity suite
 compares observable outputs with stored goldens and checks that fixture stores

@@ -22,6 +22,40 @@ enum MessageScope {
 
 pub struct T3;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct T3StoreTables {
+    pub projects: bool,
+    pub threads: bool,
+    pub messages: bool,
+}
+
+impl T3StoreTables {
+    pub fn is_v2(&self) -> bool {
+        self.projects || self.threads
+    }
+}
+
+pub(crate) fn t3_store_tables(con: &rusqlite::Connection) -> Result<T3StoreTables> {
+    let mut stmt = con.prepare(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('projection_projects','orchestration_v2_projection_threads','orchestration_v2_projection_messages')",
+    )?;
+    let mut tables = T3StoreTables {
+        projects: false,
+        threads: false,
+        messages: false,
+    };
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    for name in rows {
+        match name?.as_str() {
+            "projection_projects" => tables.projects = true,
+            "orchestration_v2_projection_threads" => tables.threads = true,
+            "orchestration_v2_projection_messages" => tables.messages = true,
+            _ => {}
+        }
+    }
+    Ok(tables)
+}
+
 pub(crate) struct ResolveMemo {
     native_threads: Vec<(String, String)>,
     rows: Vec<Session>,
@@ -348,7 +382,8 @@ impl T3 {
             return Ok(None);
         }
         let con = db::open(ctx, "t3", &path)?;
-        if db::table_exists(&con, "orchestration_v2_projection_threads")? {
+        let tables = t3_store_tables(&con)?;
+        if tables.is_v2() && tables.threads {
             Ok(Some(con))
         } else {
             Ok(None)
@@ -871,6 +906,51 @@ mod tests {
         );
         assert!(diagnostics[0].message.contains("thread-bad"));
         assert!(diagnostics[1].message.contains("thread-worse"));
+    }
+}
+
+#[cfg(test)]
+mod store_tables_tests {
+    use super::*;
+
+    #[test]
+    fn t3_probe_reports_partial_schema_tables() {
+        let cases = [
+            ("", (false, false, false, false)),
+            (
+                "CREATE TABLE projection_projects (workspace_root TEXT)",
+                (true, false, false, true),
+            ),
+            (
+                "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT)",
+                (false, true, false, true),
+            ),
+            (
+                "CREATE TABLE orchestration_v2_projection_messages (thread_id TEXT)",
+                (false, false, true, false),
+            ),
+            (
+                "CREATE TABLE projection_projects (workspace_root TEXT); CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT); CREATE TABLE orchestration_v2_projection_messages (thread_id TEXT)",
+                (true, true, true, true),
+            ),
+        ];
+        for (sql, (projects, threads, messages, is_v2)) in cases {
+            let con = rusqlite::Connection::open_in_memory().unwrap();
+            if !sql.is_empty() {
+                con.execute_batch(sql).unwrap();
+            }
+            let tables = t3_store_tables(&con).unwrap();
+            assert_eq!(
+                (
+                    tables.projects,
+                    tables.threads,
+                    tables.messages,
+                    tables.is_v2()
+                ),
+                (projects, threads, messages, is_v2),
+                "{sql}"
+            );
+        }
     }
 }
 

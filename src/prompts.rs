@@ -9,24 +9,37 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
 fn machine_prefix(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    let trimmed = trimmed
+        .strip_prefix("<user_request>")
+        .map(|rest| rest.trim_start_matches([' ', '\t', '\r', '\n', '\x0c', '\x0b']))
+        .unwrap_or(trimmed);
+    let first = trimmed.lines().next().unwrap_or("");
     [
         "[telepathica]",
         "[agent-mailbox]",
         "[lookout-nudge]",
         "<task-notification>",
-        "Delegated task ",
+        "Delegated task \"",
+        "Delegated task node:",
+        "Delegated task thread:",
+        "Delegated task finished. Read the result with task_status {",
+        "Delegated tasks finished. Call task_status once per taskId in [",
         "<command-",
         "Base directory for this skill",
+        "[harbor-launch v1 surface=",
         "[T3 Code: the agent in T3 thread ",
+        "[T3 Code: this message came through T3 Code's tools",
         "[T3 Code: scheduled task ",
+        "Note: the T3 server restarted, and this background work was cancelled",
+        "Background command completed (exit ",
     ]
     .iter()
-    .any(|prefix| text.trim_start().starts_with(prefix))
-        || t3_pull_request_watch(text)
+    .any(|prefix| first.starts_with(prefix))
+        || t3_pull_request_watch(first)
 }
 
-fn t3_pull_request_watch(text: &str) -> bool {
-    let first = text.trim_start().lines().next().unwrap_or("");
+fn t3_pull_request_watch(first: &str) -> bool {
     (first.starts_with("Update on pull request #") || first.starts_with("Pull request #"))
         && (first.contains("which T3 Code is watching for you")
             || first.contains("so T3 Code stopped watching it"))

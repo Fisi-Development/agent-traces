@@ -224,6 +224,120 @@ pub fn python_json(v: &Value) -> String {
         _ => v.to_string(),
     }
 }
+pub fn source_parts(raw: &str) -> (&str, Option<&str>, bool) {
+    let split = raw.rsplit_once('#').filter(|(_, selector)| {
+        selector.starts_with("thread=") || selector.starts_with("session=")
+    });
+    let (path, selector) = split.map_or((raw, None), |(p, v)| (p, Some(v)));
+    let sqlite = selector.is_some() || path.ends_with(".sqlite") || path.ends_with(".db");
+    (path, selector, sqlite)
+}
+pub fn normalize_path(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if out.file_name().is_some_and(|name| name != "..") {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push("..");
+                }
+            }
+            _ => out.push(component.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
+}
+pub fn strip_verbatim_prefix(path: &str) -> String {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()
+    }
+}
+pub(crate) fn host_name(explicit: Option<&str>) -> Option<String> {
+    explicit
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            ["AGENT_TRACES_HOST", "AGENT_TRACES_HOST_ID"]
+                .into_iter()
+                .find_map(|key| {
+                    std::env::var(key)
+                        .ok()
+                        .map(|value| value.trim().to_owned())
+                        .filter(|value| !value.is_empty())
+                })
+        })
+        .or_else(machine_name)
+}
+#[cfg(target_os = "macos")]
+fn machine_name() -> Option<String> {
+    mac_host_name(scutil("HostName"), || scutil("LocalHostName"))
+        .or_else(sysinfo::System::host_name)
+}
+#[cfg(all(unix, not(target_os = "macos")))]
+fn machine_name() -> Option<String> {
+    sysinfo::System::host_name()
+}
+#[cfg(windows)]
+fn machine_name() -> Option<String> {
+    std::env::var("COMPUTERNAME")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+#[cfg(not(any(windows, unix)))]
+fn machine_name() -> Option<String> {
+    None
+}
+#[cfg(any(target_os = "macos", test))]
+fn mac_host_name(
+    host_name: Option<String>,
+    local_host_name: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    host_name.or_else(|| local_host_name().map(|name| format!("{name}.local")))
+}
+#[cfg(target_os = "macos")]
+fn scutil(key: &str) -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("/usr/sbin/scutil")
+        .args(["--get", key])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    child.stdout.take()?.read_to_end(&mut buf).ok()?;
+    let name = String::from_utf8(buf).ok()?.trim().to_string();
+    (!name.is_empty()).then_some(name)
+}
+
 /// Return a string value directly, or render non-string JSON with Python spacing.
 pub fn value_text(v: &Value) -> String {
     v.as_str()
@@ -420,11 +534,86 @@ mod tests {
 
 #[cfg(test)]
 mod one_line_tests {
-    use super::one_line;
+    use super::{mac_host_name, normalize_path, one_line, source_parts, strip_verbatim_prefix};
 
     #[test]
     fn utf16le_tool_output_loses_its_nuls() {
         let utf16: String = "NAME  STATE".chars().flat_map(|c| [c, '\0']).collect();
         assert_eq!(one_line(&utf16, 80), "NAME STATE");
+    }
+    #[test]
+    fn mac_host_ignores_the_dhcp_name_and_keeps_the_local_host_name() {
+        assert_eq!(
+            mac_host_name(None, || Some("mac-one".into())).as_deref(),
+            Some("mac-one.local")
+        );
+        assert_eq!(
+            mac_host_name(Some("studio.example".into()), || {
+                panic!("LocalHostName looked up although HostName is set")
+            })
+            .as_deref(),
+            Some("studio.example")
+        );
+        assert_eq!(mac_host_name(None, || None), None);
+    }
+    #[test]
+    fn source_parts_splits_only_sqlite_selectors_and_flags_db_paths() {
+        assert_eq!(
+            source_parts("~/sessions/a#thread=abc"),
+            ("~/sessions/a", Some("thread=abc"), true)
+        );
+        assert_eq!(
+            source_parts("~/sessions/a#session=xyz"),
+            ("~/sessions/a", Some("session=xyz"), true)
+        );
+        assert_eq!(
+            source_parts("~/sessions/a#literal.jsonl"),
+            ("~/sessions/a#literal.jsonl", None, false)
+        );
+        assert_eq!(
+            source_parts("~/state.sqlite"),
+            ("~/state.sqlite", None, true)
+        );
+        assert_eq!(source_parts("~/state.db"), ("~/state.db", None, true));
+        assert_eq!(
+            source_parts("~/state.jsonl"),
+            ("~/state.jsonl", None, false)
+        );
+    }
+    #[test]
+    fn normalize_path_keeps_leading_parents_and_handles_roots_and_empty_paths() {
+        use std::path::Path;
+        assert_eq!(normalize_path(Path::new("")), std::path::PathBuf::from("."));
+        assert_eq!(
+            normalize_path(Path::new("./a/./b/..")),
+            std::path::PathBuf::from("a")
+        );
+        assert_eq!(
+            normalize_path(Path::new("../a/../../b")),
+            std::path::PathBuf::from("../../b")
+        );
+        assert_eq!(
+            normalize_path(Path::new("/a/../../b")),
+            std::path::PathBuf::from("/b")
+        );
+        assert_eq!(
+            normalize_path(Path::new("a/../../..")),
+            std::path::PathBuf::from("../..")
+        );
+    }
+    #[test]
+    fn strip_verbatim_prefix_unescapes_drive_and_unc_paths() {
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\C:\work\a.jsonl"),
+            r"C:\work\a.jsonl"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\UNC\server\share\a.jsonl"),
+            r"\\server\share\a.jsonl"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(r"C:\work\a.jsonl"),
+            r"C:\work\a.jsonl"
+        );
     }
 }

@@ -93,11 +93,7 @@ const BASE_TABLES: &[&str] = &[
     "memory_docs",
 ];
 
-const DERIVED_VIEWS: [(&str, &str, &str); 2] = [
-    (
-        "v_sessions_dedup",
-        "scoped_sessions_dedup",
-        "SELECT s.session_id,s.scope,s.host,s.harness,s.cwd,s.repo,s.branch,s.title,
+const DEDUP_SQL: &str = "SELECT s.session_id,s.scope,s.host,s.harness,s.cwd,s.repo,s.branch,s.title,
             coalesce(s.t3_thread_id,(SELECT min(a.t3_thread_id) FROM main.t3_aliases a
               WHERE a.provider=s.harness AND a.native_session_id=s.session_id AND a.scope=s.scope)) AS t3_thread_id,
             s.parent_session_id,s.started_at,s.updated_at,s.model,s.first_prompt,
@@ -106,21 +102,29 @@ const DERIVED_VIEWS: [(&str, &str, &str); 2] = [
             SELECT 1 FROM main.t3_aliases a JOIN main.sessions native ON native.harness=a.provider
               AND native.session_id=a.native_session_id AND native.scope=a.scope
             WHERE a.t3_thread_id=s.session_id AND a.scope=s.scope
-          )",
-    ),
-    (
-        "v_tool_calls",
-        "scoped_tool_calls",
-        "SELECT calls.event_key,calls.session_id,calls.host,calls.tool_use_id,calls.tool_name,
+          )";
+
+const CALLS_SQL: &str = "SELECT calls.event_key,calls.session_id,calls.host,calls.tool_use_id,calls.tool_name,
             calls.ts,calls.scope,calls.tool_input,results.event_key AS result_event_key,
             results.text AS result,results.is_error,results.exit_code,results.duration_ms
           FROM main.events calls LEFT JOIN main.events results ON results.rowid=(
             SELECT result.rowid FROM main.events result WHERE result.session_id=calls.session_id AND result.host=calls.host
-              AND result.tool_use_id=calls.tool_use_id AND result.role='tool_result' AND result.scope=calls.scope
-            ORDER BY (result.kind = 'item_completed') DESC, result.seq DESC LIMIT 1
+              AND result.tool_use_id=calls.tool_use_id AND result.scope=calls.scope
+              AND result.kind IN ('tool_result', 'item_completed')
+            ORDER BY (result.kind = 'item_completed') DESC, result.ts, result.event_key LIMIT 1
           ) AND results.scope=calls.scope
-          WHERE calls.role='tool_use'",
-    ),
+          WHERE calls.kind='tool_use'";
+
+const SEARCH_SQL: &str = "SELECT e.event_key,e.session_id,e.ts,e.kind,e.tool_name,
+             snippet(events_fts,-1,'[',']',' … ',32) AS snippet
+             FROM events_fts JOIN events e ON e.rowid=events_fts.rowid
+             WHERE events_fts MATCH ?1 AND (?2 IS NULL OR e.scope=?2)
+             AND (?3 IS NULL OR e.ts>=?3) AND (?4 IS NULL OR e.session_id=?4)
+             ORDER BY e.ts DESC,e.event_key";
+
+const DERIVED_VIEWS: [(&str, &str, &str); 2] = [
+    ("v_sessions_dedup", "scoped_sessions_dedup", DEDUP_SQL),
+    ("v_tool_calls", "scoped_tool_calls", CALLS_SQL),
 ];
 
 pub(crate) fn create_derived_views(con: &Connection, scope: Option<&str>) -> Result<()> {
@@ -579,14 +583,7 @@ pub(crate) fn search(con: &Connection, args: Search<'_>, bounds: Bounds) -> Resu
     let deadline = Instant::now() + Duration::from_millis(bounds.timeout_ms);
     constrain(con, deadline)?;
     let sql = match args.source {
-        "events" => {
-            "SELECT e.event_key,e.session_id,e.ts,e.kind,e.tool_name,
-             snippet(events_fts,-1,'[',']',' … ',32) AS snippet
-             FROM events_fts JOIN events e ON e.rowid=events_fts.rowid
-             WHERE events_fts MATCH ?1 AND (?2 IS NULL OR e.scope=?2)
-             AND (?3 IS NULL OR e.ts>=?3) AND (?4 IS NULL OR e.session_id=?4)
-             ORDER BY e.ts DESC,e.event_key"
-        }
+        "events" => SEARCH_SQL,
         "memory_docs" => bail!(
             "traces_search source \"memory_docs\" is retired; search live file-backed memory with `python3 tools/memory.py find <terms>` or use traces_search for sessions"
         ),

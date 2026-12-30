@@ -1,12 +1,10 @@
 //! Explicit, closed v1 projection. This module never discovers or opens stores.
-use std::path::{Component, PathBuf};
-
 use serde_json::{Value, json};
 
 use crate::{
     context::Context,
     model::Session,
-    util::{micros_z, parse_ts, redact, s},
+    util::{micros_z, normalize_path, parse_ts, redact, s, source_parts, strip_verbatim_prefix},
 };
 
 pub fn timestamp(value: &Value) -> Value {
@@ -25,51 +23,25 @@ fn absolute(ctx: &Context, text: &str) -> String {
             .unwrap_or_else(|_| ctx.home.clone())
             .join(path)
     };
-    let mut normalized = PathBuf::new();
-    for part in path.components() {
-        match part {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            _ => normalized.push(part.as_os_str()),
-        }
-    }
+    let normalized = normalize_path(&path);
     if let Some(cached) = ctx.canonical_paths.borrow().get(&normalized) {
         return cached.clone();
     }
     let canonical = std::fs::canonicalize(&normalized).unwrap_or_else(|_| normalized.clone());
-    let text = canonical.to_string_lossy().into_owned();
-    // canonicalize on Windows uses extended-length spelling; retain ordinary native paths.
-    let text = if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{unc}")
-    } else {
-        text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
-    };
+    let text = strip_verbatim_prefix(&canonical.to_string_lossy());
     ctx.canonical_paths
         .borrow_mut()
         .insert(normalized, text.clone());
     text
 }
 
-fn source_parts(row: &Session) -> (&str, Option<&str>, bool) {
-    let raw = s(row, "path");
-    // A '#' in a real JSONL filename is not a SQLite selector.
-    let split = raw.rsplit_once('#').filter(|(_, selector)| {
-        selector.starts_with("thread=") || selector.starts_with("session=")
-    });
-    let (path, selector) = split.map_or((raw, None), |(p, v)| (p, Some(v)));
-    let sqlite = selector.is_some() || path.ends_with(".sqlite") || path.ends_with(".db");
-    (path, selector, sqlite)
-}
-
 fn source(ctx: &Context, row: &Session) -> Value {
-    let (path, selector, sqlite) = source_parts(row);
+    let (path, selector, sqlite) = source_parts(s(row, "path"));
     json!({"kind": if sqlite {"sqlite"} else {"jsonl"}, "path":absolute(ctx,path), "selector":selector})
 }
 
 pub fn identity(ctx: &Context, row: &Session) -> Value {
-    let (path, _, sqlite) = source_parts(row);
+    let (path, _, sqlite) = source_parts(s(row, "path"));
     let store = if !s(row, "store_id").is_empty() {
         s(row, "store_id").to_owned()
     } else if sqlite {

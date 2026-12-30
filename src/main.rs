@@ -762,6 +762,12 @@ fn execute_with_writers(
                 }
                 T3Command::Events(opts) => {
                     validate_metadata_fields(&opts.fields, t3_query::EVENT_FIELDS)?;
+                    let note = t3_query::events_time_scan_note(opts);
+                    if !note.is_empty() {
+                        let _ =
+                            stderr.write_all(output_text(&note, cfg!(windows), false).as_bytes());
+                        let _ = stderr.flush();
+                    }
                     let value = t3_query::events(ctx, opts)?;
                     if !opts.fields.is_empty() {
                         let text = metadata_fields(
@@ -774,7 +780,15 @@ fn execute_with_writers(
                             ..Default::default()
                         });
                     }
-                    (value, opts.json)
+                    let text = if opts.json {
+                        value.to_string()
+                    } else {
+                        serde_json::to_string_pretty(&value)?
+                    };
+                    return Ok(CommandOutput {
+                        stdout: redact(&text) + "\n",
+                        ..Default::default()
+                    });
                 }
                 T3Command::Tasks(opts) => {
                     let value = t3_query::tasks(ctx, opts)?;
@@ -1753,7 +1767,13 @@ fn main() {
         let _ = Cli::command().print_help();
         std::process::exit(2)
     };
-    let ctx = Context::from_env();
+    let ctx = match Context::try_from_env() {
+        Ok(ctx) => ctx,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+    };
     let v1 = cmd.format().is_some_and(Format::v1);
     if let Some(version) = cmd.format().and_then(|f| f.schema_version.as_deref())
         && version != "1"

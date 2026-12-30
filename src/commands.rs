@@ -13,7 +13,7 @@ use std::{
     borrow::Borrow,
     collections::BTreeSet,
     ops::Range,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::LazyLock,
 };
 
@@ -481,24 +481,7 @@ pub fn tree(ctx: &Context, row: &Session, kids: &[Session]) -> CommandOutput {
     }
 }
 fn normalized(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in path.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if out.file_name().is_some_and(|n| n != "..") {
-                    out.pop();
-                } else if !out.has_root() {
-                    out.push("..");
-                }
-            }
-            _ => out.push(c.as_os_str()),
-        }
-    }
-    if out.as_os_str().is_empty() {
-        out.push(".")
-    }
-    out
+    crate::util::normalize_path(path)
 }
 struct Handoff<'a> {
     events: Vec<Event>,

@@ -10,6 +10,40 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Clone, Default)]
+pub struct CodexScan {
+    pub homes: Vec<PathBuf>,
+    pub blocked: HashSet<PathBuf>,
+    pub unlisted: HashSet<PathBuf>,
+    pub held: HashSet<PathBuf>,
+}
+
+pub fn resolved_home_from(
+    windows: bool,
+    mut var: impl FnMut(&str) -> Option<std::ffi::OsString>,
+) -> anyhow::Result<PathBuf> {
+    let keys: &[&str] = if windows {
+        &["AGENT_TRACES_HOME", "USERPROFILE", "HOME"]
+    } else {
+        &["AGENT_TRACES_HOME", "HOME"]
+    };
+    for key in keys {
+        if let Some(value) = var(key)
+            && !value.is_empty()
+        {
+            return Ok(PathBuf::from(value));
+        }
+    }
+    if windows {
+        anyhow::bail!("agent-traces needs USERPROFILE, HOME or AGENT_TRACES_HOME on Windows")
+    }
+    anyhow::bail!("agent-traces needs HOME or AGENT_TRACES_HOME")
+}
+
+pub fn resolved_home() -> anyhow::Result<PathBuf> {
+    resolved_home_from(cfg!(windows), |key| std::env::var_os(key))
+}
+
 pub struct Context {
     pub home: PathBuf,
     pub cache_dir: PathBuf,
@@ -17,6 +51,8 @@ pub struct Context {
     /// A test's own XDG data home, so a fixture never reads the host's store.
     #[cfg(test)]
     pub data_home: Option<PathBuf>,
+    #[cfg(test)]
+    pub codex_home: Option<Option<PathBuf>>,
     pub now: DateTime<Utc>,
     pub host_id: Option<String>,
     pub self_ids: HashSet<String>,
@@ -31,6 +67,7 @@ pub struct Context {
     pub(crate) t3_resolve: RefCell<Option<ResolveMemo>>,
     pub(crate) claude_files: RefCell<HashMap<PathBuf, Vec<(PathBuf, bool)>>>,
     pub(crate) codex_rollouts: RefCell<HashMap<PathBuf, HashMap<String, Vec<PathBuf>>>>,
+    pub codex_scan: RefCell<CodexScan>,
     /// How the last prefilter used the find index, for the `searched:` footer.
     pub index_summary: RefCell<Option<String>>,
     /// The find index and the transcripts it answered in the last prefilter,
@@ -45,10 +82,10 @@ pub struct Context {
 }
 impl Context {
     pub fn from_env() -> Self {
-        let home = std::env::var_os("AGENT_TRACES_HOME")
-            .or_else(|| std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
+        Self::try_from_env().unwrap_or_else(|error| panic!("{error}"))
+    }
+    pub fn try_from_env() -> anyhow::Result<Self> {
+        let home = resolved_home()?;
         let cache_dir = std::env::var_os("AGENT_TRACES_CACHE")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".cache").join("agent-traces"));
@@ -59,12 +96,14 @@ impl Context {
             .ok()
             .and_then(|s| crate::util::parse_ts(&Value::String(s)))
             .unwrap_or_else(Utc::now);
-        Self {
+        Ok(Self {
             home,
             cache_dir,
             out_dir,
             #[cfg(test)]
             data_home: None,
+            #[cfg(test)]
+            codex_home: None,
             now,
             host_id: std::env::var("AGENT_TRACES_HOST_ID")
                 .ok()
@@ -88,6 +127,7 @@ impl Context {
             t3_resolve: RefCell::new(None),
             claude_files: RefCell::new(HashMap::new()),
             codex_rollouts: RefCell::new(HashMap::new()),
+            codex_scan: RefCell::new(CodexScan::default()),
             index_summary: RefCell::new(None),
             index_docs: RefCell::new(None),
             known_sessions: RefCell::new(vec![]),
@@ -96,7 +136,7 @@ impl Context {
             known_t3_by_provider: RefCell::new(HashMap::new()),
             canonical_paths: RefCell::new(HashMap::new()),
             protected_sources: RefCell::new(HashSet::new()),
-        }
+        })
     }
     /// The XDG data directory, which opencode's store honors. A test sets `data_home` instead of
     /// skipping, so its fixture reads its own store whatever the host configured.
@@ -143,10 +183,7 @@ impl Context {
                 self.known_sessions.borrow_mut().push(row.clone());
             }
             let source = crate::util::s(row, "path");
-            let source = source
-                .rsplit_once('#')
-                .filter(|(_, s)| s.starts_with("thread=") || s.starts_with("session="))
-                .map_or(source, |(p, _)| p);
+            let (source, _, _) = crate::util::source_parts(source);
             if !source.is_empty() {
                 self.protect_source(&self.expand(source));
             }
@@ -276,4 +313,62 @@ fn row_offset(row: &str) -> u64 {
     row.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn home_from(windows: bool, pairs: &[(&'static str, &'static str)]) -> anyhow::Result<PathBuf> {
+        resolved_home_from(windows, |key| {
+            pairs
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| std::ffi::OsString::from(value))
+        })
+    }
+
+    #[test]
+    fn resolved_home_prefers_override_then_windows_profile_then_home() {
+        assert_eq!(
+            home_from(
+                true,
+                &[
+                    ("AGENT_TRACES_HOME", "/override"),
+                    ("USERPROFILE", "/profile"),
+                    ("HOME", "/home"),
+                ]
+            )
+            .unwrap(),
+            PathBuf::from("/override")
+        );
+        assert_eq!(
+            home_from(true, &[("USERPROFILE", "/profile"), ("HOME", "/home")]).unwrap(),
+            PathBuf::from("/profile")
+        );
+        assert_eq!(
+            home_from(true, &[("HOME", "/home")]).unwrap(),
+            PathBuf::from("/home")
+        );
+        assert_eq!(
+            home_from(false, &[("HOME", "/home"), ("USERPROFILE", "/profile")]).unwrap(),
+            PathBuf::from("/home")
+        );
+    }
+
+    #[test]
+    fn resolved_home_ignores_empty_values_and_rejects_missing() {
+        let empty = home_from(
+            true,
+            &[
+                ("AGENT_TRACES_HOME", ""),
+                ("USERPROFILE", ""),
+                ("HOME", "/home"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(empty, PathBuf::from("/home"));
+        assert!(home_from(true, &[("AGENT_TRACES_HOME", "")]).is_err());
+        assert!(home_from(false, &[]).is_err());
+    }
 }

@@ -2,7 +2,7 @@
 use crate::storage::jsonl::{escapable, fold, json_content};
 pub use crate::util::event_text;
 use crate::{
-    adapters::opencode::OpenCode,
+    adapters::{opencode::OpenCode, t3::t3_store_tables},
     context::Context,
     model::{Event, Session},
     util::{label, one_line, parse_ts, s},
@@ -217,12 +217,7 @@ fn sql_candidates(
                 continue;
             }
             let found = crate::storage::sqlite::open(ctx, harness, &path).and_then(|con| {
-                if v2
-                    && !crate::storage::sqlite::table_exists(
-                        &con,
-                        "orchestration_v2_projection_messages",
-                    )?
-                {
+                if v2 && !t3_store_tables(&con)?.messages {
                     return Ok(HashSet::new());
                 }
                 t3_candidates(&con, v2, terms, roles, within)
@@ -1857,5 +1852,27 @@ mod sql_tests {
             assert_eq!(diagnostics.len(), 1, "{want}");
             assert_eq!(diagnostics[0].code, "store_unreadable");
         }
+    }
+
+    #[test]
+    fn t3_v2_search_skips_a_store_without_its_messages_projection() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join(".t3").join("userdata");
+        std::fs::create_dir_all(&dir).unwrap();
+        rusqlite::Connection::open(dir.join("state.sqlite"))
+            .unwrap()
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE projection_thread_messages(thread_id TEXT,role TEXT,text TEXT); CREATE TABLE projection_thread_activities(thread_id TEXT,kind TEXT,summary TEXT,payload_json TEXT); INSERT INTO projection_thread_messages VALUES ('v1','user','alpha');")
+            .unwrap();
+        rusqlite::Connection::open(dir.join("statev2.sqlite"))
+            .unwrap()
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE projection_projects(workspace_root TEXT); CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT);")
+            .unwrap();
+        let mut ctx = Context::from_env();
+        ctx.home = temp.path().to_owned();
+        assert_eq!(
+            sql_candidates(&ctx, "t3", &["alpha".into()], &["prompt", "tool"], None).unwrap(),
+            HashSet::from(["v1".into()])
+        );
+        assert!(ctx.diagnostics.borrow().is_empty());
     }
 }

@@ -549,6 +549,73 @@ fn threads_title_filter_and_fields() {
     );
 }
 #[test]
+fn events_time_filters_warn_without_indexed_selectors() {
+    let f = Fixture::new();
+    f._writer
+        .execute_batch(
+            "UPDATE orchestration_events SET occurred_at='2026-10-02T01:50:00Z' WHERE sequence=6;
+             UPDATE orchestration_events SET occurred_at='2026-10-02T01:20:00Z' WHERE sequence=7;",
+        )
+        .unwrap();
+    let help = Command::new(env!("CARGO_BIN_EXE_agent-traces"))
+        .args(["t3", "events", "--help"])
+        .output()
+        .unwrap();
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(help.contains("scans the whole events table"), "{help}");
+    assert!(help.contains("uses T3's sequence index"), "{help}");
+    let window = [
+        "events",
+        "--since",
+        "2026-10-02T01:10:00Z",
+        "--until",
+        "2026-10-02T01:30:00Z",
+        "--count-by",
+        "type",
+        "--json",
+    ];
+    let time_only = f.run(&window);
+    assert!(time_only.status.success());
+    let note = String::from_utf8_lossy(&time_only.stderr);
+    assert!(
+        note.contains(
+            "t3 events: --since/--until without --thread or --after-seq scans the whole events table"
+        ),
+        "{note}"
+    );
+    assert!(
+        note.contains("--thread") && note.contains("--after-seq"),
+        "{note}"
+    );
+    let value: Value = serde_json::from_slice(&time_only.stdout).unwrap();
+    assert_eq!(value["total"], 1);
+    assert_eq!(value["counts"][0]["value"], "message.updated");
+    let fields = f.run(&[
+        "events",
+        "--since",
+        "2026-10-02T01:10:00Z",
+        "--until",
+        "2026-10-02T01:30:00Z",
+        "--fields",
+        "sequence",
+    ]);
+    assert!(fields.status.success());
+    assert_eq!(String::from_utf8_lossy(&fields.stdout), "7\n");
+    assert!(String::from_utf8_lossy(&fields.stderr).contains("scans the whole events table"));
+    for extra in [["--thread", "a"], ["--after-seq", "0"]] {
+        let mut args = window.to_vec();
+        args.extend_from_slice(&extra);
+        let out = f.run(&args);
+        assert!(out.status.success());
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains("whole events table"),
+            "{out:?}"
+        );
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(value["total"], 1, "{extra:?}");
+    }
+}
+#[test]
 fn threads_title_folds_unicode_case() {
     let f = Fixture::new();
     f._writer

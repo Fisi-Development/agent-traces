@@ -139,7 +139,10 @@ matching events regardless of the limit. For example,
 `agent-traces t3 events --type thread.settled --actor client --count-by creation_source --json`.
 T3 indexes events by sequence and by thread, so `--thread` and `--after-seq` are
 fast; a type, actor or time filter without them reads the whole events table,
-which on a multi-gigabyte store takes seconds to minutes.
+which on a multi-gigabyte store takes seconds to minutes. A time filter without
+`--thread` or `--after-seq` prints a stderr note recommending those indexed
+selectors; results stay exact across out-of-order event timestamps and the
+source store stays read only.
 Payloads are omitted unless `--payload` is set, then redacted. A redacted
 payload over 2000 characters prints as a summary instead: `"truncated":true`,
 its `bytes`, and only its top-level `type`, `itemType`, `title`, `id`, `runId`,
@@ -169,10 +172,10 @@ timestamps, parent thread and child thread, but never the task payload.
 | Command | Purpose |
 | --- | --- |
 | `where` | Locate stores and describe coverage |
-| `sync-db [--full] [--db PATH] [--replay-budget-secs N]` | Refresh the local normalized trace database. Codex command completions retain the scrubbed command in `tool_input` and the output in `text`. A source counts as unchanged when its inode, size, mtime and ctime match. The device number is ignored, because macOS can renumber a volume at boot. |
+| `sync-db [--full] [--db PATH] [--scope-config PATH] [--replay-budget-secs N]` | Refresh the local normalized trace database. Codex command completions retain the scrubbed command in `tool_input` and the output in `text`. A source counts as unchanged when its inode, size, mtime and ctime match. The device number is ignored, because macOS can renumber a volume at boot. |
 | `sql STATEMENT [--limit N] [--timeout-ms MS] [--json]` | Run one bounded, read-only SELECT |
 | `mcp [--db PATH]` | Serve local trace tools over stdio |
-| `export-delta --cursor PATH [--out PATH]` | Export normalized changes after a durable cursor. Codex completion text includes the command before the output when available. |
+| `export-delta --cursor PATH [--db PATH] [--scope-config PATH] [--max-events N] [--out PATH]` | Export normalized changes after a durable cursor. Codex completion text includes the command before the output when available. |
 | `ls` | List, filter, project, or count sessions by date, harness, cwd, and keyword |
 | `find QUERY` | Rank matching sessions with BM25 |
 | `index` | Bring the `find` index up to date for every indexed session, with no time budget |

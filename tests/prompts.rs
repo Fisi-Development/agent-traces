@@ -289,7 +289,7 @@ fn prefixes_redaction_unicode_and_resumed_session_window() {
         "[agent-mailbox] job",
         "[lookout-nudge] job",
         "<task-notification>job</task-notification>",
-        "Delegated task job",
+        "Delegated task \"job\" [completed]",
         "<command-name>test</command-name>",
         "Base directory for this skill: test",
         "[T3 Code: the agent in T3 thread \"thread\" sent this message, not the user.]\n\njob",

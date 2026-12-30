@@ -83,14 +83,18 @@ pub struct EventsArgs {
     pub types: Vec<String>,
     #[arg(long, value_parser = ["server", "client"])]
     pub actor: Option<String>,
+    /// Narrow to one thread; uses T3's stream index
     #[arg(long)]
     pub thread: Option<String>,
     #[arg(long)]
     pub kind: Option<String>,
+    /// Only events at or after this time; without --thread or --after-seq scans the whole events table
     #[arg(long)]
     pub since: Option<String>,
+    /// Only events at or before this time; without --thread or --after-seq scans the whole events table
     #[arg(long)]
     pub until: Option<String>,
+    /// Only events after this sequence; uses T3's sequence index
     #[arg(long)]
     pub after_seq: Option<i64>,
     #[arg(long, default_value_t = 200)]
@@ -353,6 +357,17 @@ fn truncated_payload(payload: &Value, bytes: usize) -> Value {
         out[key] = kept;
     }
     out
+}
+
+pub fn events_time_scan_note(opts: &EventsArgs) -> String {
+    if (opts.since.is_some() || opts.until.is_some())
+        && opts.thread.is_none()
+        && opts.after_seq.is_none()
+    {
+        "t3 events: --since/--until without --thread or --after-seq scans the whole events table; pass --thread or --after-seq (an earlier verified sequence) for an indexed query\n".to_owned()
+    } else {
+        String::new()
+    }
 }
 
 pub fn events(ctx: &Context, opts: &EventsArgs) -> Result<Value> {
